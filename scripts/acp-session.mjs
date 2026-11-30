@@ -30,7 +30,7 @@ function activeModel(data) {
   return undefined
 }
 
-function sessionTransport(child, signal) {
+function sessionTransport(child, signal, onModel) {
   let id = 0
   let pending = null
   let failure = null
@@ -39,6 +39,14 @@ function sessionTransport(child, signal) {
   let answer = ''
   let count = 0
   let buffer = Buffer.alloc(0)
+
+  function observeModel(data) {
+    const observed = activeModel(data)
+    if (observed && observed !== model) {
+      model = observed
+      onModel?.(model)
+    }
+  }
 
   function fail(error) {
     failure ??= error
@@ -84,7 +92,7 @@ function sessionTransport(child, signal) {
           answer += update.content.text
           if (answer.length > maxAnswer) throw new Error('ACP response exceeded its size limit')
         } else if (update?.sessionUpdate === 'config_option_update') {
-          model = activeModel(update)
+          observeModel(update)
         }
       }
       return
@@ -140,14 +148,14 @@ function sessionTransport(child, signal) {
     },
     setSession(session) {
       sessionId = session.sessionId
-      model = activeModel(session)
+      observeModel(session)
     },
     result: () => ({ text: answer, model, sessionId }),
     dispose: () => signal.removeEventListener('abort', onAbort),
   }
 }
 
-export async function runAcp(command, prompt, { env, signal, worktree }) {
+export async function runAcp(command, prompt, { env, signal, worktree, onModel }) {
   const scoped = AbortSignal.any([signal, AbortSignal.timeout(worktree ? 30 * 60_000 : 180_000)])
   scoped.throwIfAborted()
   const cwd = await realpath(worktree ?? await mkdtemp(join(tmpdir(), 'fax-acp-')))
@@ -157,7 +165,7 @@ export async function runAcp(command, prompt, { env, signal, worktree }) {
   try {
     child = launchWorkerChild(command[0], command.slice(1), { cwd, env })
     closed = once(child, 'close').catch(() => {})
-    transport = sessionTransport(child, scoped)
+    transport = sessionTransport(child, scoped, onModel)
     const hello = await transport.request('initialize', {
       protocolVersion: 1,
       clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false },

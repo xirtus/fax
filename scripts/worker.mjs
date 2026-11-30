@@ -251,13 +251,13 @@ function textParts(parts) {
     .map(part => part.text).join('')
 }
 
-async function askPlan(plan, assignment, signal) {
+async function askPlan(plan, assignment, signal, onModel) {
   const { provider, base, command, model, key } = plan
   if (['acp', 'claude', 'codex'].includes(provider)) {
     const prompt = `${planningInstructions}\n\nAssignment data:\n${assignment}`
     if (provider === 'codex') return runCodexPlan(run, plan, prompt, signal)
     if (provider === 'claude') return runClaudePlan(run, plan, prompt, signal)
-    return runAcp(command, prompt, { env: workerChildEnvironment(), signal })
+    return runAcp(command, prompt, { env: workerChildEnvironment(), signal, onModel })
   }
   let url
   let body
@@ -291,7 +291,7 @@ async function askPlan(plan, assignment, signal) {
   return { text, model: observedModel }
 }
 
-async function plan(config, task, signal) {
+async function plan(config, task, signal, onModel) {
   const assignment = JSON.stringify({
     title: task.title,
     assignment: task.body,
@@ -300,7 +300,7 @@ async function plan(config, task, signal) {
     })),
     roster: (task.roster ?? []).map(({ username, role, online }) => ({ username, role, online })),
   })
-  const { text, model, sessionId, limit } = await askPlan(config.plan, assignment, signal)
+  const { text, model, sessionId, limit } = await askPlan(config.plan, assignment, signal, onModel)
   if (typeof text !== 'string' || !text.trim()) throw new Error('The planning provider returned no answer')
   const presence = typeof model === 'string' && model.trim()
     ? { model: bound(model.trim(), 180), modelSource: 'runtime' }
@@ -424,7 +424,7 @@ async function uploadPatch(config, task, contents, signal) {
   }
 }
 
-async function code(config, task, signal) {
+async function code(config, task, signal, onModel) {
   if (!Object.hasOwn(config.workspaces, task.projectId)) {
     throw new Error(`No local checkout mapped for project ${task.projectId}`)
   }
@@ -459,7 +459,7 @@ async function code(config, task, signal) {
     let summary
     let presence = {}
     if (config.acpCode) {
-      reported = await runAcp(config.acpCode, input, { worktree, signal, env: workerChildEnvironment() })
+      reported = await runAcp(config.acpCode, input, { worktree, signal, onModel, env: workerChildEnvironment() })
       if (reported.model) presence = { model: reported.model, modelSource: 'runtime' }
       if (reported.limit === 'credits') {
         return { ok: false, sessionId: reported.sessionId, ...presence,
@@ -603,20 +603,29 @@ function configuredPresence(config) {
 async function work(config, task) {
   const lease = new AbortController()
   const signal = AbortSignal.any([cancelled.signal, lease.signal])
-  const presence = task.mode === 'plan' ? configuredPresence(config) : {}
+  let presence = task.mode === 'plan' ? configuredPresence(config) : { model: null }
   const claim = { taskId: task.id, claim: task.claim }
   const heartbeat = () => api(config, 'heartbeat', { device: config.device, status: 'working', ...presence, ...claim }, signal)
   await heartbeat()
   let renewal
-  const timer = setInterval(() => {
+  function renew() {
     if (renewal) return
+    const sent = presence
     renewal = heartbeat().catch(error => lease.abort(new Error(`Task lease lost: ${error.message}`)))
-      .finally(() => { renewal = undefined })
-  }, heartbeatMs)
+      .finally(() => {
+        renewal = undefined
+        if (!signal.aborted && sent !== presence) renew()
+      })
+  }
+  const timer = setInterval(renew, heartbeatMs)
+  const onModel = model => {
+    presence = { model, modelSource: 'runtime' }
+    renew()
+  }
   let output
   let limit
   try {
-    output = await adapters[task.mode](config, task, signal)
+    output = await adapters[task.mode](config, task, signal, onModel)
   } catch (error) {
     if (error instanceof ProviderLimit) {
       limit = error
@@ -626,7 +635,7 @@ async function work(config, task) {
     output = { ok: false, result: bound(error.message, maxResult), ...limit?.evidence }
   } finally {
     clearInterval(timer)
-    await renewal
+    while (renewal) await renewal
   }
   signal.throwIfAborted()
   if (limit) {
