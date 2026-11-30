@@ -343,7 +343,7 @@ async function work(client, config, run, cancellation) {
     try {
       const state = await imageApi(client, config.projectId, 'state')
       const settled = state.images.runs.find(item => item.id === run.id)
-      const report = await publishImageChecks(settled, config.reporting, { token: process.env.FAX_GITHUB_CHECKS_TOKEN })
+      const report = await publishImageChecks(settled, config.reporting)
       console.info(`Image ${run.id}: ${report.published.length} GitHub checks confirmed`)
     } catch (error) {
       console.error(`Image proof is saved. GitHub Checks reporting can be retried for run ${run.id}: ${error.message}`)

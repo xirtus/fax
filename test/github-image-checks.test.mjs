@@ -1,5 +1,8 @@
 import assert from 'node:assert/strict'
-import { createHash } from 'node:crypto'
+import { createHash, generateKeyPairSync, verify } from 'node:crypto'
+import { mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { test } from 'node:test'
 import { checkPlan, publishImageChecks } from '../scripts/github-image-checks.mjs'
 
@@ -57,6 +60,51 @@ test('GitHub check reporter writes immutable, idempotent proofs without exposing
   const second = await publishImageChecks(run, config, { token, fetcher })
   assert.ok(second.published.every(item => item.existing && item.head === tested))
   assert.equal(posts, 2)
+})
+
+test('the Checks App mints and uses a credential for only the tested repository', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'fax-checks-app-'))
+  t.after(() => rm(dir, { recursive: true, force: true }))
+  const path = join(dir, 'app.pem')
+  const { privateKey, publicKey } = generateKeyPairSync('rsa', { modulusLength: 2048 })
+  await writeFile(path, privateKey.export({ type: 'pkcs1', format: 'pem' }), { mode: 0o600 })
+  const env = { FAX_GITHUB_CHECKS_APP_CLIENT_ID: 'Iv1.fixture', FAX_GITHUB_CHECKS_APP_KEY_FILE: path }
+  const scoped = 'ghs_12345_e30.e30.fixture'
+  let mints = 0
+  let writes = 0
+  let scope = { checks: 'write', metadata: 'read' }
+  const fetcher = async (href, options) => {
+    const url = new URL(href)
+    assert.equal(url.origin, 'https://api.github.com')
+    const credential = options.headers.Authorization.replace(/^Bearer /, '')
+    if (url.pathname.endsWith('/installation') || url.pathname.endsWith('/access_tokens')) {
+      const [header, claims, signature] = credential.split('.')
+      assert.equal(JSON.parse(Buffer.from(header, 'base64url')).alg, 'RS256')
+      assert.equal(JSON.parse(Buffer.from(claims, 'base64url')).iss, env.FAX_GITHUB_CHECKS_APP_CLIENT_ID)
+      assert.ok(verify('RSA-SHA256', Buffer.from(`${header}.${claims}`), publicKey, Buffer.from(signature, 'base64url')))
+      if (options.method === 'GET') {
+        assert.equal(url.pathname, `/repos/${repository}/installation`)
+        return Response.json({ id: 123 })
+      }
+      assert.equal(url.pathname, '/app/installations/123/access_tokens')
+      assert.deepEqual(JSON.parse(options.body), { repositories: ['sexos'], permissions: { checks: 'write' } })
+      mints += 1
+      return Response.json({ token: scoped, repositories: [{ full_name: 'Fixture/SexOS' }], permissions: scope }, { status: 201 })
+    }
+    assert.equal(credential, scoped)
+    if (options.method === 'GET') {
+      assert.equal(url.pathname, `/repos/${repository}/commits/${tested}/check-runs`)
+      return Response.json({ total_count: 0, check_runs: [] })
+    }
+    assert.equal(url.pathname, `/repos/${repository}/check-runs`)
+    return Response.json({ ...JSON.parse(options.body), id: ++writes }, { status: 201 })
+  }
+  assert.equal((await publishImageChecks(fixture(), config, { env, fetcher })).published.length, 2)
+  assert.equal(mints, 1)
+  assert.equal(writes, 2)
+  scope = { ...scope, contents: 'write' }
+  await assert.rejects(publishImageChecks(fixture(), config, { env, fetcher }), /single-repository Checks credential/)
+  assert.equal(writes, 2)
 })
 
 test('moved image proofs are skipped by default and cannot follow the new PR head', async () => {

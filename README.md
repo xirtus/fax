@@ -136,6 +136,8 @@ Start with a disposable mirror and a stand-in build driver before connecting dev
 
 The opt-in [GitHub checks reporter](scripts/github-image-checks.mjs) reads settled image proof and publishes only to each tested commit SHA. Start with a dry run and a config containing the Fax project ID and an explicit `repositories` allowlist. Enable GitHub writes with `--publish` and supply a separate `FAX_GITHUB_CHECKS_TOKEN` with Checks access. Set `checksConfig` in the image worker's local config to report automatically after it commits proof. If GitHub is unavailable, the hub retains its proof and you can retry reporting by run ID.
 
+To mint short-lived GitHub App tokens automatically, configure `FAX_GITHUB_CHECKS_APP_CLIENT_ID` and `FAX_GITHUB_CHECKS_APP_KEY_FILE` on the reporting host. Use a private PEM outside the repository and install the App with Checks write access on the allowed repositories. The reporter requests a separate token for each repository and verifies its scope before publishing. [GitHub App installation tokens](https://docs.github.com/en/apps/creating-github-apps/authenticating-with-a-github-app/generating-an-installation-access-token-for-a-github-app)
+
 ```sh
 node scripts/github-image-checks.mjs --config /path/to/checks.json --run RUN_ID
 ```
