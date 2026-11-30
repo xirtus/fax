@@ -5,11 +5,16 @@ import { join } from 'node:path';
 import test from 'node:test';
 import { Store, token } from '../store.mjs';
 
-function setup(t, { path = ':memory:' } = {}) {
+function setup(t, { directory } = {}) {
   let now = 1000;
   const secret = token();
-  let store = new Store(path, secret, { now: () => now });
-  t.after(() => store.db.close());
+  const path = directory ? join(directory, 'fax.sqlite') : ':memory:';
+  let store;
+  t.after(() => {
+    store?.db.close();
+    if (directory) rmSync(directory, { recursive: true, force: true, maxRetries: 5 });
+  });
+  store = new Store(path, secret, { now: () => now });
   const actor = credentials => request => store.execute(store.authenticate(credentials), request);
   const admin = actor(secret);
   const makeProject = name => admin({ action: 'create_project', name }).projectId;
@@ -25,6 +30,7 @@ function setup(t, { path = ':memory:' } = {}) {
     advance: milliseconds => { now += milliseconds; },
     reopen: () => {
       store.db.close();
+      store = undefined;
       store = new Store(path, secret, { now: () => now });
     },
   };
@@ -75,8 +81,7 @@ test('x17 grants are scoped and the next project waits for an expired lease to b
 
 test('x17 enforces the hard window limit and survives a restart or a revoked grant', t => {
   const directory = mkdtempSync(join(tmpdir(), 'fax-x17-'));
-  t.after(() => rmSync(directory, { recursive: true, force: true }));
-  const { admin, projectId, operations, register, advance, reopen } = setup(t, { path: join(directory, 'fax.sqlite') });
+  const { admin, projectId, operations, register, advance, reopen } = setup(t, { directory });
   const worker = register('device-worker', [projectId], 'device');
   const operator = operations(admin);
   const device = operations(worker);

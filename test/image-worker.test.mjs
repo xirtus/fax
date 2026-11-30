@@ -15,7 +15,19 @@ const worker = fileURLToPath(new URL('../scripts/image-worker.mjs', import.meta.
 
 test('image worker checks out exact heads and refuses stale proof or a ref moved outside the hub', async t => {
   const root = await mkdtemp(join(tmpdir(), 'fax-image-test-'))
-  t.after(() => rm(root, { recursive: true, force: true, maxRetries: 3 }))
+  let store
+  let server
+  t.after(async () => {
+    if (server?.listening) {
+      await new Promise(resolve => {
+        server.close(resolve)
+        server.closeAllConnections()
+      })
+    }
+    store?.artifacts?.close()
+    store?.db.close()
+    await rm(root, { recursive: true, force: true, maxRetries: 5 })
+  })
   const checkout = join(root, 'checkout')
   const mirror = join(root, 'mirror.git')
   await mkdir(checkout)
@@ -36,18 +48,10 @@ test('image worker checks out exact heads and refuses stale proof or a ref moved
   const evidence = join(root, 'evidence')
   await mkdir(evidence)
   const admin = makeToken()
-  const store = new Store(':memory:', admin, { artifactPath: join(root, 'artifacts') })
-  const server = createFaxServer(store)
+  store = new Store(':memory:', admin, { artifactPath: join(root, 'artifacts') })
+  server = createFaxServer(store)
   server.listen(0, '127.0.0.1')
   await once(server, 'listening')
-  t.after(async () => {
-    await new Promise(resolve => {
-      server.close(resolve)
-      server.closeAllConnections()
-    })
-    store.artifacts.close()
-    store.db.close()
-  })
   const base = `http://127.0.0.1:${server.address().port}`
   async function call(action, fields) {
     const response = await fetch(`${base}/api`, {

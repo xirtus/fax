@@ -87,7 +87,19 @@ for (const mode of ['detached', 'branch', 'large patch', 'non-UTF-8 patch']) {
     const largePatch = mode === 'large patch'
     const nonUtf8Patch = mode === 'non-UTF-8 patch'
     const dir = await mkdtemp(join(tmpdir(), 'project-fax-worker-'))
-    t.after(async () => rm(dir, { recursive: true, force: true }))
+    let store
+    let hub
+    t.after(async () => {
+      if (hub?.listening) {
+        await new Promise(resolve => {
+          hub.close(resolve)
+          hub.closeAllConnections()
+        })
+      }
+      store?.artifacts?.close()
+      store?.db.close()
+      await rm(dir, { recursive: true, force: true, maxRetries: 5 })
+    })
     const source = join(dir, 'source')
     const runner = join(dir, 'dsh.cjs')
     const root = join(dir, 'worktrees')
@@ -129,18 +141,10 @@ console.log(JSON.stringify({ type: 'final', sessionId: 'session-fixture', text: 
 `)
 
     const admin = makeToken()
-    const store = new Store(':memory:', admin, { artifactPath: join(dir, 'artifacts') })
-    t.after(() => {
-      store.artifacts.close()
-      store.db.close()
-    })
-    const hub = createFaxServer(store)
+    store = new Store(':memory:', admin, { artifactPath: join(dir, 'artifacts') })
+    hub = createFaxServer(store)
     hub.listen(0, '127.0.0.1')
     await once(hub, 'listening')
-    t.after(() => new Promise(resolve => {
-      hub.close(resolve)
-      hub.closeAllConnections()
-    }))
     const hubUrl = `http://127.0.0.1:${hub.address().port}`
     const call = async (action, fields = {}) => {
       const response = await fetch(`${hubUrl}/api`, {
