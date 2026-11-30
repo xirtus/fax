@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <title>Project Fax · Leeloo Passport</title>
+  <link rel="stylesheet" href="/style.css">
+  <script type="module" src="/auth/leeloo.js"></script>
+</head>
+<body>
+  <main class="gate">
+    <section class="gate-card" aria-labelledby="title">
+      <h1 id="title">Project Fax</h1>
+      <p>Open an enrolled workspace with Leeloo Passport.</p>
+      <p id="status" role="status">Checking your Passport session…</p>
+      <p><a id="passport" hidden>Sign in to Passport</a></p>
+      <form id="enter-project" hidden>
+        <label for="project">Project</label>
+        <select id="project" required></select>
+        <button type="submit" class="primary-button">Open workspace</button>
+      </form>
+      <p><a href="/">Use a Fax access token</a></p>
+    </section>
+  </main>
+</body>
+</html>

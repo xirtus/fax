@@ -74,6 +74,10 @@ CREATE TABLE IF NOT EXISTS access_grants (
   expires_at INTEGER NOT NULL,
   revoked_at INTEGER
 );
+CREATE TABLE IF NOT EXISTS passport_grant_issuers (
+  grant_id TEXT PRIMARY KEY REFERENCES access_grants(id) ON DELETE CASCADE,
+  principal_hash TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS access_audit (
   id TEXT PRIMARY KEY,
   actor TEXT NOT NULL REFERENCES agents(username),

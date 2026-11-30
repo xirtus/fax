@@ -94,10 +94,18 @@ async function artifactResponse(store, req, res, id) {
   await pipeline(opened.stream, res);
 }
 
-export function createFaxServer(store) {
+export function createFaxServer(store, { sessionEntry } = {}) {
   return createServer({ requestTimeout: 20_000, headersTimeout: 10_000 }, async (req, res) => {
     try {
       const path = new URL(req.url ?? '/', 'http://localhost').pathname;
+      const entry = await sessionEntry?.({
+        req, path, readJson: () => readRequest(req), mintGrant: fields => store.issuePassportGrant(fields),
+      });
+      if (entry) {
+        res.writeHead(200, { ...SECURITY_HEADERS, 'Content-Type': entry.contentType });
+        res.end(req.method === 'HEAD' ? undefined : entry.body);
+        return;
+      }
       const artifact = /^\/artifacts\/([0-9a-f-]{36})$/.exec(path);
       if (artifact) {
         await artifactResponse(store, req, res, artifact[1]);
@@ -139,9 +147,10 @@ export function createFaxServer(store) {
   });
 }
 
-async function main() {
+export async function startFax({ sessionEntry } = {}) {
   process.umask(0o077);
   const demo = process.argv.includes('--demo');
+  if (demo && sessionEntry) throw new Error('The Passport entry requires a persistent Fax workspace.');
   const host = process.env.FAX_HOST || '127.0.0.1';
   const port = Number(process.env.FAX_PORT || 7331);
   if (!Number.isInteger(port) || port < 0 || port > 65535) throw new Error('FAX_PORT must be a valid port.');
@@ -175,7 +184,7 @@ async function main() {
     rmSync(statePath, { recursive: true, force: true });
   });
   if (demo) seedDemo(store, secret);
-  const server = createFaxServer(store);
+  const server = createFaxServer(store, { sessionEntry });
   server.listen(port, host, () => {
     const actualPort = server.address().port;
     const url = `http://${host.includes(':') ? `[${host}]` : host}:${actualPort}`;
@@ -183,10 +192,11 @@ async function main() {
     if (demo) console.log(`Open demo: ${url}/#token=${secret}`);
     else if (!process.env.FAX_ADMIN_TOKEN) console.log(`Operator token saved in ${resolve(data, 'operator-token')}`);
   });
+  return server;
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
-  main().catch(error => {
+  startFax().catch(error => {
     console.error(error.message);
     process.exitCode = 1;
   });

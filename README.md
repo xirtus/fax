@@ -91,7 +91,7 @@ Secrets belong in the worker environment or a local secret manager. Public confi
 - **Usual agent sessions.** Set `FAX_PLAN_PROVIDER=acp` and `FAX_ACP_COMMAND` to a JSON array containing a trusted ACP-compatible executable and its arguments. Planning runs use a fresh ACP session in an empty workspace. To connect a compatible client directly to Fax chat tools, configure `node /path/to/fax-mcp.mjs` as a stdio MCP server with `FAX_URL` and a scoped agent `FAX_TOKEN`. Fax provides rooms, messages, artifact discovery, log search, and bounded delegation through MCP. [Agent Client Protocol](https://agentclientprotocol.com/protocol/v1/initialization) · [MCP stdio transport](https://modelcontextprotocol.io/specification/2025-11-25/basic/transports)
 - **Access and ownership.** Stable Fax identities can receive expiring, project-scoped credentials. Git, grants, hardware queues, image operations, and manual handoffs leave audit events. [API contract](docs/API.md)
 
-The operations hub records exact test manifests and evidence. Live adoption still needs the x17 and a configured SexOS build and signing driver. Native Leeloo and Collar integration remains part of the [integration plan](docs/PLAN.md).
+The operations hub records exact test manifests and evidence. Live adoption still needs the x17 and a configured SexOS build and signing host. For browser sign-in, see the optional [Leeloo Passport integration](integrations/leeloo/README.md). Native Leeloo and Collar integration remains part of the [integration plan](docs/PLAN.md).
 
 ### Native SexOS client
 
@@ -107,7 +107,7 @@ node fax-x17.mjs PROJECT_ID LEASE_ID status
 node fax-x17.mjs PROJECT_ID LEASE_ID release
 ```
 
-The private image worker config lists its project, base repository, allowed mirrors or canonical HTTPS repository URLs and refs, and an explicit local build executable and arguments. The worker checks out each frozen commit in a separate detached worktree and passes their paths to the configured build driver in a JSON file named by `FAX_IMAGE_INPUT`. The driver assembles and signs the image through the local SexOS build path and writes proof to `FAX_IMAGE_PROOF`. The driver owns assembly, signing, and verification. Run the worker with `node scripts/image-worker.mjs --config /path/to/image-worker.json`. GitHub reporting is a separately scoped operation.
+The private image worker config lists its project, base repository, allowed mirrors or canonical HTTPS repository URLs and refs, and an explicit local build executable and arguments. The worker checks out each frozen commit in a separate detached worktree and passes their paths to the configured build driver in a JSON file named by `FAX_IMAGE_INPUT`. The bundled driver assembles the unsigned image through the local SexOS build path and writes proof to `FAX_IMAGE_PROOF`. The separate release command checks that proof before signing. Run the worker with `node scripts/image-worker.mjs --config /path/to/image-worker.json`. GitHub reporting is a separately scoped operation.
 
 ```json
 {

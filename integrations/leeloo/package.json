@@ -1,0 +1,13 @@
+{
+  "name": "project-fax-leeloo",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "engines": { "node": ">=22.13" },
+  "scripts": { "start": "node start.mjs", "test": "node --test" },
+  "dependencies": {
+    "@fastify/cookie": "11.1.2",
+    "fastify": "5.12.1",
+    "leeloo-multipass": "git+https://github.com/xirtus/leeloo-multipass.git#ea9dcb2a9a2abd8cecac66ea23a6306b12ce1b09"
+  }
+}

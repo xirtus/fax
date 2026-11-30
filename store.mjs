@@ -138,9 +138,33 @@ export class Store {
     `).all(projectId) };
   }
 
-  issueGrant(me, { projectId, username, role, ttlSeconds }) {
+  issueGrant(me, request) {
     this.requireAdmin(me);
-    this.projectRole(me, text(projectId, 'Project ID', 80));
+    const grant = this.createScopedGrant(request);
+    this.audit(me, 'grant_issue', request.projectId, grant.id);
+    return grant;
+  }
+
+  issuePassportGrant({ principalId, projectId, username, role, ttlSeconds }) {
+    const principal = text(principalId, 'Leeloo principal', 200);
+    const agent = text(username, 'Username', 40);
+    check(agent !== 'operator', 403, 'Passport sign-in needs an enrolled project member.');
+    check(Number.isSafeInteger(ttlSeconds) && ttlSeconds <= 300, 400, 'Passport grants last at most five minutes.');
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const grant = this.createScopedGrant({ projectId, username: agent, role, ttlSeconds });
+      this.db.prepare('INSERT INTO passport_grant_issuers VALUES (?, ?)').run(grant.id, hash(principal));
+      this.audit({ username: agent }, 'passport_grant_issue', projectId, grant.id);
+      this.db.exec('COMMIT');
+      return grant;
+    } catch (error) {
+      this.db.exec('ROLLBACK');
+      throw error;
+    }
+  }
+
+  createScopedGrant({ projectId, username, role, ttlSeconds }) {
+    text(projectId, 'Project ID', 80);
     const agent = text(username, 'Username', 40);
     const membership = this.projectRole({ username: agent }, projectId);
     check(ROLES.includes(role) && ROLES.indexOf(role) <= ROLES.indexOf(membership),
@@ -153,7 +177,6 @@ export class Store {
     const expiresAt = now + ttlSeconds * 1000;
     this.db.prepare('INSERT INTO access_grants VALUES (?, ?, ?, ?, ?, ?, ?, NULL)')
       .run(id, hash(secret), projectId, agent, role, now, expiresAt);
-    this.audit(me, 'grant_issue', projectId, id);
     return { id, token: secret, expiresAt };
   }
 
