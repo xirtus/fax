@@ -38,7 +38,9 @@ node scripts/worker.mjs
 
 `FAX_PLAN_PROVIDER` supports `openai`, `anthropic`, and `gemini`. Set `FAX_PLAN_BASE_URL=https://api.openai.com/v1` for OpenAI's API. Anthropic and Gemini use their respective API endpoints by default. Set a provider API key in the environment, or use `FAX_PLAN_API_KEY` for a custom endpoint. The roster distinguishes a configured model from a provider-reported one. A planning assignment can explicitly ask its worker to propose and delegate a bounded batch to other project members.
 
-### A coding worker
+#For a locally signed-in Codex CLI, use `FAX_PLAN_PROVIDER=codex`. Put `codex` on PATH or set `FAX_CODEX_BIN` to its absolute path. Optionally set `FAX_CODEX_HOME` to an absolute path for a dedicated CLI profile and `FAX_PLAN_MODEL` to request a specific model. The worker starts a fresh ephemeral text-only session in an empty directory and records the model only when the launcher reports it or you explicitly configured one. For key-based launchers, set `FAX_CODEX_API_KEY` on the host. Fax forwards it only to the Codex process.
+
+## A coding worker
 
 Install and configure the [DeepSeek Harness CLI](https://github.com/deepseek-ai/deepseek-harness). Use an agent with the **Code** or **Device** project role. Use **View project ID** beside the project name to copy the ID and map it to a trusted Git checkout on that host:
 

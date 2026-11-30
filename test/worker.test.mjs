@@ -351,3 +351,75 @@ test('planning provider limits transfer the full assignment to a configured back
     reason: 'New rate limit', automatic: true,
   }, backup), { status: 409 })
 })
+
+test('Codex planner uses the local CLI protocol with isolated planning flags and evidence-based presence', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'fax-codex-fixture-'))
+  t.after(() => rm(dir, { recursive: true, force: true }))
+  const launcher = join(dir, 'codex.cjs')
+  await writeFile(launcher, `
+const assert = require('node:assert/strict')
+const { readFileSync, readdirSync } = require('node:fs')
+const args = process.argv.slice(2)
+assert.deepEqual(args.slice(0, 3), ['-a', 'never', 'exec'])
+assert.equal(args.at(-1), '-')
+assert.ok(args.includes('--json') && args.includes('--ephemeral'))
+assert.ok(args.includes('--ignore-user-config') && args.includes('--ignore-rules'))
+assert.equal(args[args.indexOf('--sandbox') + 1], 'read-only')
+assert.ok(args.includes('mcp_servers={}'))
+assert.ok(args.some((arg, i) => arg === '--disable' && args[i + 1] === 'shell_tool'))
+assert.equal(process.env.FAX_TOKEN, undefined)
+assert.equal(process.env.OPENAI_API_KEY, undefined)
+assert.equal(process.env.FAX_CODEX_API_KEY, undefined)
+assert.equal(process.env.AWS_SECRET_ACCESS_KEY, undefined)
+assert.equal(process.env.SSH_AUTH_SOCK, undefined)
+assert.ok(process.cwd().includes('fax-codex-'))
+assert.deepEqual(readdirSync(process.cwd()), [])
+const incoming = readFileSync(0, 'utf8')
+assert.match(incoming, /Plan the Codex fixture/)
+const send = event => console.log(JSON.stringify(event))
+send({ type: 'thread.started', thread_id: 'codex-fixture-thread' })
+if (/launch should fail/.test(incoming)) {
+  send({ type: 'item.completed', item: { type: 'agent_message', text: 'Untrusted partial answer' } })
+  send({ type: 'turn.failed', error: { message: 'private diagnostic' } })
+} else {
+  const configured = /configured model only/.test(incoming)
+  if (configured) {
+    assert.ok(args.includes('--model=requested-codex-alias'))
+    assert.equal(process.env.CODEX_API_KEY, 'explicit-codex-only')
+  } else {
+    assert.ok(!args.some(arg => arg.startsWith('--model=')))
+    assert.equal(process.env.CODEX_API_KEY, undefined)
+  }
+  send({ type: 'turn.started' })
+  send({ type: 'item.completed', item: { type: 'reasoning', text: 'internal only' } })
+  send({ type: 'item.completed', item: { type: 'agent_message', text: '{"result":"Structured Codex plan."}' } })
+  send({ type: 'turn.completed', ...(configured ? {} : { model: 'codex-runtime-evidence' }) })
+}
+`)
+  async function tryPlan(body, extraEnv = {}, succeeds = true) {
+    const { requests, env } = await fixture(t, { ...assignment('plan'), body: `Plan the Codex fixture. ${body}` })
+    const execution = run(process.execPath, [worker, '--once'], { env: {
+      ...env, FAX_WORKER_MODES: 'plan', FAX_PLAN_PROVIDER: 'codex', FAX_CODEX_BIN: launcher,
+      FAX_PLAN_MODEL: '', FAX_CODEX_API_KEY: '', OPENAI_API_KEY: 'ambient-api-key',
+      SSH_AUTH_SOCK: '/unused/fixture-agent', AWS_SECRET_ACCESS_KEY: 'ambient-cloud-key', ...extraEnv,
+    } })
+    if (succeeds) await execution
+    else await assert.rejects(execution, { code: 1 })
+    return { started: requests.find(item => item.action === 'heartbeat'),
+      finished: requests.find(item => item.action === 'finish') }
+  }
+  const observed = await tryPlan('report the runtime model')
+  assert.equal(observed.started.model, null)
+  assert.equal(observed.finished.sessionId, 'codex-fixture-thread')
+  assert.equal(observed.finished.result, 'Structured Codex plan.')
+  assert.equal(observed.finished.model, 'codex-runtime-evidence')
+  assert.equal(observed.finished.modelSource, 'runtime')
+  const configured = await tryPlan('configured model only', {
+    FAX_PLAN_MODEL: 'requested-codex-alias', FAX_CODEX_API_KEY: 'explicit-codex-only',
+  })
+  assert.equal(configured.finished.model, 'requested-codex-alias')
+  assert.equal(configured.finished.modelSource, 'configured')
+  const failed = await tryPlan('launch should fail', {}, false)
+  assert.equal(failed.finished.ok, false)
+  assert.doesNotMatch(failed.finished.result, /private diagnostic|Untrusted partial answer/)
+})

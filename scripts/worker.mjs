@@ -7,6 +7,7 @@ import { isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { pathToFileURL } from 'node:url'
 import { readAcpCommand, runAcpPlan } from './acp-plan.mjs'
+import { readCodexPlan, runCodexPlan } from './codex-plan.mjs'
 import { launchWorkerChild, stopWorkerChild, workerChildEnvironment } from './child-process.mjs'
 import { prepareRun, promoteRun, publishRun, readGitPolicies, recordRun } from './git-run.mjs'
 
@@ -87,14 +88,16 @@ function settings(env, args) {
   let plan
   if (modes.includes('plan')) {
     const model = env.FAX_PLAN_MODEL?.trim()
-    if (model?.length > 180 || (!model && planProvider !== 'acp')) {
+    if (model?.length > 180 || (!model && !['acp', 'codex'].includes(planProvider))) {
       throw new Error('Set FAX_PLAN_MODEL to the requested model ID (180 characters maximum)')
     }
     if (planProvider === 'acp') {
       plan = { provider: 'acp', command: readAcpCommand(env.FAX_ACP_COMMAND), model }
+    } else if (planProvider === 'codex') {
+      plan = { provider: 'codex', ...readCodexPlan(env), model }
     } else {
       if (!Object.hasOwn(providers, planProvider)) {
-        throw new Error('FAX_PLAN_PROVIDER accepts openai, anthropic, gemini, or acp')
+        throw new Error('FAX_PLAN_PROVIDER accepts openai, anthropic, gemini, acp, or codex')
       }
       const base = endpoint(env.FAX_PLAN_BASE_URL || providers[planProvider][0], 'FAX_PLAN_BASE_URL')
       const credentialEndpoint = planProvider === 'openai'
@@ -232,9 +235,12 @@ function textParts(parts) {
     .map(part => part.text).join('')
 }
 
-async function askPlan({ provider, base, command, model, key }, assignment, signal) {
-  if (provider === 'acp') {
-    return runAcpPlan(command, `${planningInstructions}\n\nAssignment data:\n${assignment}`, { env: workerChildEnvironment(), signal })
+async function askPlan(plan, assignment, signal) {
+  const { provider, base, command, model, key } = plan
+  if (provider === 'acp' || provider === 'codex') {
+    const prompt = `${planningInstructions}\n\nAssignment data:\n${assignment}`
+    return provider === 'codex' ? runCodexPlan(run, plan, prompt, signal)
+      : runAcpPlan(command, prompt, { env: workerChildEnvironment(), signal })
   }
   let url
   let body
