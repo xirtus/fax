@@ -20,10 +20,14 @@ export class ProjectGit {
         head_sha TEXT,
         source_task_id TEXT REFERENCES tasks(id),
         published INTEGER NOT NULL DEFAULT 0,
-        pull_request_url TEXT
+        pull_request_url TEXT,
+        bundle_artifact_id TEXT
       );
       CREATE INDEX IF NOT EXISTS task_git_branch ON task_git(repository, run_branch);
     `);
+    if (!this.db.prepare('PRAGMA table_info(task_git)').all().some(column => column.name === 'bundle_artifact_id')) {
+      this.db.exec('ALTER TABLE task_git ADD COLUMN bundle_artifact_id TEXT');
+    }
   }
 
   check(condition, status, message) {
@@ -72,7 +76,9 @@ export class ProjectGit {
     return this.db.prepare(`
       SELECT repository, base_branch AS baseBranch, run_branch AS runBranch, base_sha AS baseSha,
              expected_sha AS expectedSha, head_sha AS headSha, source_task_id AS sourceTaskId,
-             published, pull_request_url AS pullRequestUrl
+             published, pull_request_url AS pullRequestUrl, bundle_artifact_id AS bundleArtifactId,
+             (SELECT source.bundle_artifact_id FROM task_git source
+              WHERE source.task_id = task_git.source_task_id) AS sourceBundleArtifactId
       FROM task_git WHERE task_id = ?
     `).get(id) ?? null;
   }
@@ -102,7 +108,7 @@ export class ProjectGit {
     `).get(branch.repository, branch.runBranch, taskId);
   }
 
-  finish(task, ok, metadata) {
+  finish(me, task, ok, metadata) {
     const expected = this.task(task.id);
     if (!expected) {
       this.check(metadata == null, 400, 'This assignment has no Git branch policy.');
@@ -117,19 +123,27 @@ export class ProjectGit {
     400, 'Report the assigned Git branch and exact commit IDs.');
     if (task.mode === 'publish') {
       const prefix = `https://github.com/${expected.repository.toLowerCase()}/pull/`;
-      this.check(metadata.headSha === expected.expectedSha && metadata.published === true
+      this.check(metadata.bundleArtifactId == null && metadata.headSha === expected.expectedSha && metadata.published === true
         && typeof metadata.pullRequestUrl === 'string' && metadata.pullRequestUrl.toLowerCase().startsWith(prefix)
         && /^[1-9]\d*$/.test(metadata.pullRequestUrl.slice(prefix.length)),
       400, 'Report the exact approved GitHub pull request.');
     } else {
       this.check(!metadata.published && !metadata.pullRequestUrl, 400, 'Coding tasks cannot report publication.');
     }
+    let bundleId = null;
+    if (metadata.bundleArtifactId != null) {
+      this.check(this.store.artifacts && metadata.headSha !== metadata.baseSha, 400, 'A Git bundle needs a new coding commit.');
+      const bundle = this.store.artifacts.status(me, metadata.bundleArtifactId);
+      this.check(bundle.complete && bundle.projectId === task.project_id && bundle.uploadedBy === me.username
+        && bundle.name === `${task.id}.bundle` && bundle.size > 0, 404, 'Git bundle is unavailable for this task.');
+      bundleId = bundle.id;
+    }
     this.db.prepare(`
-      UPDATE task_git SET base_sha = ?, head_sha = ?, published = ?, pull_request_url = ? WHERE task_id = ?
-    `).run(metadata.baseSha, metadata.headSha, Number(task.mode === 'publish'), metadata.pullRequestUrl ?? null, task.id);
+      UPDATE task_git SET base_sha = ?, head_sha = ?, published = ?, pull_request_url = ?, bundle_artifact_id = ? WHERE task_id = ?
+    `).run(metadata.baseSha, metadata.headSha, Number(task.mode === 'publish'), metadata.pullRequestUrl ?? null, bundleId, task.id);
   }
 
-  followup(me, { taskId, body }, mode) {
+  followup(me, { taskId, body, agent }, mode) {
     this.store.requireAdmin(me);
     const source = this.store.getTask(taskId);
     const git = this.task(source.id);
@@ -145,7 +159,7 @@ export class ProjectGit {
     const title = `${label} ${source.title}`.slice(0, 90);
     const request = mode === 'publish' ? `Publish ${git.runBranch} at ${git.headSha} as a draft pull request.` : body;
     const [followup] = this.store.delegate(me, {
-      roomId: source.room_id, tasks: [{ title, body: request, mode: 'code', agent: source.agent }],
+      roomId: source.room_id, tasks: [{ title, body: request, mode: 'code', agent: agent ?? source.agent }],
     }).tasks;
     this.attach(followup.id, { ...git, expectedSha: git.headSha }, source.id);
     if (mode === 'publish') this.db.prepare("UPDATE tasks SET mode = 'publish' WHERE id = ?").run(followup.id);

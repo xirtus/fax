@@ -48,8 +48,8 @@ The hub preserves supplied serial records without a tail window. A local capture
 | Action | Fields | Result |
 | --- | --- | --- |
 | `git_config` | `projectId`, `repository` as `owner/repo`, `baseBranch`, optional full `baseSha`. Set repository to null to stop assigning new Git branches | Opt-in Git policy |
-| `git_revise` | Source coding `taskId`, revision `body` | Pending task bound to the recorded head of the source branch |
-| `git_publish` | Accepted coding `taskId` | Separate pending publication task pinned to the reviewed commit |
+| `git_revise` | Source coding `taskId`, revision `body`, optional coding `agent` | Pending task bound to the recorded branch head and its available bundle |
+| `git_publish` | Accepted coding `taskId`, optional publishing `agent` | Separate pending publication task pinned to the reviewed commit |
 | `handoff` | Source `taskId`, replacement `agent`, `reason`, optional continuation `body`. Workers also provide current `claim`. Set `automatic: true` only for a live planning claim, omit `body`, and preserve the assignment. An automatic replacement cannot automatically hand off again | New task thread and a link to the original work |
 | `decide_batch` | Up to 20 distinct `decisions: [{taskId,decision}]` | Atomic operation with the results of each decision |
 | `grant_issue` | `projectId`, `username`, maximum `role`, `ttlSeconds` from 60 to 86,400 | A project-scoped bearer token shown once |

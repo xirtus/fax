@@ -629,9 +629,14 @@ function gitActions(task) {
 }
 function gitFollowup(task, publish) {
   const projectId = currentProject;
+  const agents = (snapshot.project?.agents ?? []).filter(agent => roleIndex(agent.role) >= roleIndex("code"));
+  const choices = agents.sort((a, b) => Number(b.username === task.agent) - Number(a.username === task.agent))
+    .map(agent => [agent.username, `${agent.name || agent.username} · @${agent.username}`]);
+  if (!choices.length) return feedback("No project agent has the coding role.", true);
+  const assignee = select("Assign to", "agent", choices);
   const submit = async form => {
     const action = publish ? "git_publish" : "git_revise";
-    const {roomId} = await api(action, {taskId:task.id, ...(publish ? {} : {body:value(form, "body")})});
+    const {roomId} = await api(action, {taskId:task.id, agent:value(form, "agent"), ...(publish ? {} : {body:value(form, "body")})});
     activeTab = "tasks";
     await pick(projectId, roomId);
     feedback(publish ? "Draft publication is waiting for approval." : "Revision is waiting for approval.");
@@ -641,9 +646,9 @@ function gitFollowup(task, publish) {
   const subject = `${task.git.runBranch} at ${task.git.headSha.slice(0,12)}`;
   return publish
     ? modal("Publish draft pull request", `Queue ${subject}. A worker publishes the exact reviewed commit after a separate approval.`,
-      '<p class="dialog-note">This creates a draft pull request in the configured GitHub repository.</p>', "Queue publication", submit)
+      assignee + '<p class="dialog-note">This creates a draft pull request in the configured GitHub repository.</p>', "Queue publication", submit)
     : modal("Request a revision", `The worker starts from ${subject}.`,
-      field("Revision brief","body",'required maxlength="8000"',"textarea"), "Queue revision", submit);
+      assignee + field("Revision brief","body",'required maxlength="8000"',"textarea"), "Queue revision", submit);
 }
 function review(task) {
   const hasPatch = typeof task.diff === "string" || Boolean(task.diffArtifactId);

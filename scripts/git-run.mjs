@@ -82,7 +82,7 @@ async function validateRun(git, checkout, policy, assignment, signal) {
   if (repo !== policy.repository) throw new Error('The local checkout origin does not match the project repository')
 }
 
-export async function prepareRun(git, checkout, policy, assignment, signal) {
+export async function prepareRun(git, checkout, policy, assignment, signal, { restore } = {}) {
   await validateRun(git, checkout, policy, assignment, signal)
   const { runBranch, baseBranch, expectedSha } = assignment
   let baseSha
@@ -91,11 +91,20 @@ export async function prepareRun(git, checkout, policy, assignment, signal) {
     const ref = localRef(runBranch)
     const current = await refSha(git, checkout, ref, signal)
     baseSha = await commitSha(git, checkout, assignment.baseSha, signal)
+    const source = assignment.sourceTaskId
+    let prepared
+    if (current !== expectedSha && expectedSha !== baseSha && validTaskId(source)) {
+      prepared = await refSha(git, checkout, preparedRef(source), signal)
+      if (!prepared && assignment.sourceBundleArtifactId && restore) {
+        await restore(source, assignment.sourceBundleArtifactId, expectedSha)
+        prepared = expectedSha
+      }
+    }
     await git(checkout, ['merge-base', '--is-ancestor', baseSha, expectedSha], signal)
     if (current !== expectedSha) {
-      const source = assignment.sourceTaskId
-      const prepared = validTaskId(source) ? await refSha(git, checkout, preparedRef(source), signal) : null
-      if (prepared !== expectedSha) throw new Error('The run branch no longer matches the approved commit')
+      if (expectedSha !== baseSha && prepared !== expectedSha) {
+        throw new Error('The run branch no longer matches the approved commit')
+      }
       if (current) await git(checkout, ['merge-base', '--is-ancestor', current, expectedSha], signal)
       await replaceRef(git, checkout, ref, expectedSha, current, signal)
     }
@@ -106,6 +115,21 @@ export async function prepareRun(git, checkout, policy, assignment, signal) {
   }
   return { repository: policy.repository, baseBranch, runBranch, baseSha, expectedSha,
     startSha: expectedSha ?? baseSha }
+}
+
+export function writeRunBundle(git, checkout, taskId, baseSha, file, signal) {
+  if (!validTaskId(taskId) || !fullSha(baseSha)) throw new Error('Invalid Git bundle source')
+  return git(checkout, ['bundle', 'create', file, preparedRef(taskId), `^${baseSha}`], signal)
+}
+
+export async function importRunBundle(git, checkout, source, expectedSha, file, signal) {
+  if (!validTaskId(source) || !fullSha(expectedSha)) throw new Error('Invalid Git bundle assignment')
+  const ref = preparedRef(source)
+  const heads = (await git(checkout, ['bundle', 'list-heads', file], signal)).trim()
+  if (heads !== `${expectedSha} ${ref}`) throw new Error('Git bundle does not match the reviewed commit')
+  await git(checkout, ['bundle', 'verify', file], signal)
+  await git(checkout, ['-c', 'protocol.file.allow=always', '-c', 'fetch.fsckObjects=true',
+    'fetch', '--no-write-fetch-head', '--no-tags', '--no-auto-maintenance', '--', file, ref], signal)
 }
 
 export async function recordRun(git, worktree, run, taskId, signal) {
@@ -208,11 +232,11 @@ export async function pushGitHub(git, checkout, run, secret, signal) {
 }
 
 export async function publishRun(git, checkout, policy, task, signal, {
-  fetcher = fetch, push = pushGitHub,
+  fetcher = fetch, push = pushGitHub, restore,
 } = {}) {
   if (!policy?.publish || !policy.token) throw new Error('GitHub publishing is not enabled for this local project')
   if (!task.git?.expectedSha || !task.git?.baseSha) throw new Error('Publishing requires an exact reviewed commit and its original base')
-  const run = await prepareRun(git, checkout, policy, task.git, signal)
+  const run = await prepareRun(git, checkout, policy, task.git, signal, { restore })
   const { repository, baseBranch, baseSha, runBranch, expectedSha } = run
   if (baseSha === expectedSha) throw new Error('This run has no new commit to publish')
   const query = new URLSearchParams({ state: 'open', head: `${repository.split('/')[0]}:${runBranch}`, base: baseBranch })

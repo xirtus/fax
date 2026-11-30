@@ -228,6 +228,11 @@ globalThis.fetch = async (url, options) => {
       runtimeArgs = ['--import', pathToFileURL(interceptor).href]
     }
     const codeOnce = () => run(process.execPath, [...runtimeArgs, worker, '--once'], { env: codingEnv })
+    const independent = join(dir, 'independent-checkout')
+    if (branchMode) {
+      await run('git', ['clone', '--no-local', source, independent])
+      await run('git', ['remote', 'set-url', 'origin', `https://github.com/${repository}.git`], { cwd: independent })
+    }
     await codeOnce()
     assert.equal((await call('state', { projectId })).project.tasks.find(task => task.id === child.id).status, 'pending')
     await call('decide', { taskId: child.id, decision: 'approve' })
@@ -269,14 +274,28 @@ globalThis.fetch = async (url, options) => {
     assert.equal((await call('decide', { taskId: child.id, decision: 'accept' })).status, 'completed')
     if (branchMode) {
       assert.equal(reviewed.git.runBranch, `fax/${child.id}`)
-      const { id } = await call('git_revise', { taskId: child.id, body: 'Revise the greeting' })
+      assert.match(reviewed.git.bundleArtifactId, /^[a-f0-9-]{36}$/)
+      const outsider = await call('register', { username: 'outsider', name: 'Outside the project' })
+      const forbidden = await fetch(`${hubUrl}/artifacts/${reviewed.git.bundleArtifactId}`, {
+        headers: { authorization: `Bearer ${outsider.token}` },
+      })
+      assert.equal(forbidden.status, 404)
+      await forbidden.body.cancel()
+      await assert.rejects(run('git', ['cat-file', '-t', reviewed.git.headSha], { cwd: independent }))
+      const reviser = await call('register', { username: 'reviser', name: 'Independent coder' })
+      await call('role', { projectId, username: 'reviser', role: 'code' })
+      const { id } = await call('git_revise', { taskId: child.id, body: 'Revise the greeting', agent: 'reviser' })
       await call('decide', { taskId: id, decision: 'approve' })
-      await run(process.execPath, [worker, '--once'], { env: codingEnv })
+      await run(process.execPath, [worker, '--once'], { env: { ...codingEnv, FAX_TOKEN: reviser.token,
+        FAX_WORKSPACES: JSON.stringify({ [projectId]: independent }) } })
       const revision = (await call('state', { projectId })).project.tasks.find(task => task.id === id)
-      assert.equal(revision.status, 'review')
+      assert.equal(revision.status, 'review', revision.result)
+      assert.equal(revision.agent, 'reviser')
       assert.equal(revision.git.baseSha, reviewed.git.baseSha)
       assert.equal(revision.git.runBranch, reviewed.git.runBranch)
       assert.equal(revision.git.expectedSha, reviewed.git.headSha)
+      assert.equal(revision.git.sourceBundleArtifactId, reviewed.git.bundleArtifactId)
+      assert.equal((await run('git', ['rev-parse', `${revision.git.headSha}^`], { cwd: independent })).stdout.trim(), reviewed.git.headSha)
       assert.match(revision.diff, /-old\n\+revised/)
     } else {
       assert.equal((await run('git', ['branch', '--list', 'fax/*'], { cwd: source })).stdout, '')

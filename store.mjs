@@ -621,7 +621,7 @@ export class Store {
         404, 'Patch artifact is unavailable for this task.');
       this.db.prepare('INSERT INTO task_patch_links VALUES (?, ?)').run(task.id, patch.id);
     }
-    this.git.finish(task, ok, git);
+    this.git.finish(me, task, ok, git);
     const status = !ok ? 'failed' : task.mode === 'code' ? 'review' : 'completed';
     this.endTask(task, status, report, me.username, diff ?? null, text(sessionId, 'Session ID', 180, true));
     return { status };

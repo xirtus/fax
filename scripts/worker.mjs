@@ -1,16 +1,21 @@
 #!/usr/bin/env node
 
 import { createHash, randomUUID } from 'node:crypto'
-import { mkdir, mkdtemp, realpath } from 'node:fs/promises'
-import { homedir, hostname } from 'node:os'
+import { createWriteStream } from 'node:fs'
+import { mkdir, mkdtemp, realpath, rm } from 'node:fs/promises'
+import { homedir, hostname, tmpdir } from 'node:os'
 import { isAbsolute, join, relative, resolve, sep } from 'node:path'
+import { Transform } from 'node:stream'
+import { pipeline } from 'node:stream/promises'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { pathToFileURL } from 'node:url'
 import { readAcpCommand, runAcpPlan } from './acp-plan.mjs'
 import { readClaudePlan, runClaudePlan } from './claude-plan.mjs'
 import { readCodexPlan, runCodexPlan } from './codex-plan.mjs'
 import { launchWorkerChild, stopWorkerChild, workerChildEnvironment } from './child-process.mjs'
-import { prepareRun, promoteRun, publishRun, readGitPolicies, recordRun } from './git-run.mjs'
+import { faxClient } from '../client.mjs'
+import { uploadFile } from '../upload-file.mjs'
+import { importRunBundle, prepareRun, promoteRun, publishRun, readGitPolicies, recordRun, writeRunBundle } from './git-run.mjs'
 
 const pollMs = 2500
 const heartbeatMs = 10_000
@@ -423,7 +428,8 @@ async function code(config, task, signal) {
   const checkout = await realpath(config.workspaces[task.projectId])
   const gitPolicy = config.gitPolicies.get(task.projectId)
   if (gitPolicy && !task.git) throw new Error('This project requires a hub Git run assignment')
-  const gitRun = task.git ? await prepareRun(git, checkout, gitPolicy, task.git, signal) : null
+  const restore = bundleRestorer(config, task, checkout, signal)
+  const gitRun = task.git ? await prepareRun(git, checkout, gitPolicy, task.git, signal, { restore }) : null
   const base = gitRun?.startSha ?? (await git(checkout, ['rev-parse', 'HEAD'], signal)).trim()
   const top = await realpath((await git(checkout, ['rev-parse', '--show-toplevel'], signal)).trim())
   await mkdir(config.worktreeRoot, { recursive: true, mode: 0o700 })
@@ -470,7 +476,17 @@ async function code(config, task, signal) {
       ? () => promoteRun(git, checkout, gitRun, task.id, metadata.headSha, AbortSignal.timeout(15_000))
       : undefined
     const resultMetadata = { sessionId: reported.sessionId, git: metadata, localCommit }
-    const summary = reported.final.text?.trim() || 'DeepSeek Harness completed the approved task.'
+    let summary = reported.final.text?.trim() || 'DeepSeek Harness completed the approved task.'
+    if (metadata && metadata.headSha !== metadata.baseSha) {
+      try {
+        metadata.bundleArtifactId = await shareRunBundle(config, task, worktree, holder, metadata, signal)
+      } catch (error) {
+        signal.throwIfAborted()
+        console.error(`Could not share the reviewed commit for ${task.id}: ${error.message}`)
+        const note = '\n\nGit bundle upload failed. Follow-up work needs the original checkout.'
+        summary = bound(summary, maxResult - note.length) + note
+      }
+    }
     if (patch.length <= maxDiff) {
       const diff = patch.toString('utf8')
       if (Buffer.from(diff).equals(patch)) return { ok: true, result: bound(summary, maxResult), diff, ...resultMetadata }
@@ -487,6 +503,55 @@ async function code(config, task, signal) {
     }
   } finally {
     console.info(`Retained coding worktree for task ${task.id}: ${worktree}`)
+  }
+}
+
+function artifactClient(config) {
+  return faxClient({ FAX_URL: config.url.slice(0, -'/api'.length), FAX_TOKEN: config.token })
+}
+
+async function shareRunBundle(config, task, worktree, holder, metadata, signal) {
+  const file = join(holder, `${task.id}.bundle`)
+  try {
+    await writeRunBundle(git, worktree, task.id, metadata.baseSha, file, signal)
+    const bundle = await uploadFile(artifactClient(config), task.projectId, file, { signal })
+    if (!bundle.complete) throw new Error('Fax did not confirm the Git bundle upload')
+    return bundle.id
+  } finally {
+    await rm(file, { force: true })
+  }
+}
+
+function bundleRestorer(config, task, checkout, signal) {
+  return async (source, id, head) => {
+    if (typeof id !== 'string' || !/^[a-f0-9-]{36}$/.test(id)) throw new Error('Invalid Git bundle artifact ID')
+    const client = artifactClient(config)
+    const metadata = await client.api({ action: 'artifact_status', id }, { signal })
+    const { size, sha256 } = metadata
+    if (metadata.id !== id || metadata.projectId !== task.projectId || !metadata.complete ||
+        metadata.name !== `${source}.bundle` || !Number.isSafeInteger(size) || size < 1 ||
+        size > 2 * 1024 ** 3 || !/^[a-f0-9]{64}$/.test(sha256)) {
+      throw new Error('Fax Git bundle metadata does not match this assignment')
+    }
+    const scratch = await mkdtemp(join(tmpdir(), 'fax-bundle-'))
+    try {
+      const file = join(scratch, 'run.bundle')
+      const response = await client.request(`/artifacts/${id}`, { signal, timeout: 30 * 60_000 })
+      const hash = createHash('sha256')
+      let received = 0
+      await pipeline(response.body, new Transform({
+        transform(chunk, encoding, done) {
+          received += chunk.length
+          if (received > size) return done(new Error('Fax Git bundle exceeds its recorded size'))
+          hash.update(chunk)
+          done(null, chunk)
+        },
+      }), createWriteStream(file, { flags: 'wx', mode: 0o600 }), { signal })
+      if (received !== size || hash.digest('hex') !== sha256) throw new Error('Fax Git bundle failed its SHA-256 check')
+      await importRunBundle(git, checkout, source, head, file, signal)
+    } finally {
+      await rm(scratch, { recursive: true, force: true })
+    }
   }
 }
 
@@ -509,7 +574,8 @@ async function device(config, task, signal) {
 async function publish(config, task, signal) {
   const policy = config.gitPolicies.get(task.projectId)
   const checkout = await realpath(config.workspaces[task.projectId])
-  const metadata = await publishRun(git, checkout, policy, task, signal)
+  const restore = bundleRestorer(config, task, checkout, signal)
+  const metadata = await publishRun(git, checkout, policy, task, signal, { restore })
   return { ok: true, result: 'Published the reviewed commit to a draft GitHub pull request.', git: metadata }
 }
 
