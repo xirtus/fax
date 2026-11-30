@@ -73,4 +73,25 @@ test('SexOS driver integrates frozen heads and records the image and check evide
   const bad = { ...limine, sha256: { ...limine.sha256, limine: '0'.repeat(64) } }
   await assert.rejects(buildSexOSImage({ ...manifest, id: 'image-bad-limine', baseWorktree: pristine },
     output, join(root, 'bad-proof.json'), process.env, { limine: bad }), /does not match the pinned SHA-256/)
+
+  await git(['checkout', '--detach', head0])
+  await writeFile(join(checkout, 'first'), 'conflicting content')
+  const competingHead = await save('conflicting candidate')
+  const competing = join(root, 'competing')
+  await git(['worktree', 'add', '--detach', competing, competingHead])
+  const cleanBase = join(root, 'clean-base')
+  await git(['worktree', 'add', '--detach', cleanBase, head0])
+  const conflictManifest = { ...manifest, id: 'image-conflict', baseWorktree: cleanBase, entries: [entries[0],
+    { ...entries[1], head: competingHead, worktree: competing }] }
+  const conflictProof = join(root, 'conflict-proof.json')
+  const failed = await buildSexOSImage(conflictManifest, output, conflictProof)
+  assert.equal(failed.integrationHead, null)
+  assert.equal(failed.image, null)
+  assert.deepEqual(failed.checks, { 'sexos-build': false, 'boot-image': false })
+  const log = await readFile(join(output, conflictManifest.id, 'build.log'), 'utf8')
+  assert.match(log, /CONFLICT.*first/)
+  assert.match(log, new RegExp(`Merge conflict integrating ${competingHead}`))
+  const failedProof = JSON.parse(await readFile(conflictProof, 'utf8'))
+  assert.deepEqual(failedProof.results.map(({ head, checks }) => [head, checks.every(check => !check.passed)]),
+    [[entries[0].head, true], [competingHead, true]])
 })

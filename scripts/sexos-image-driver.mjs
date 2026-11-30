@@ -84,7 +84,8 @@ export async function buildSexOSImage(input, outputRoot, proofFile, env = proces
     '-c', `core.hooksPath=${hooks}`, '-c', 'commit.gpgsign=false',
     '-c', 'user.name=Fax image worker', '-c', 'user.email=fax@localhost', ...args,
   ], cwd, log, gitEnv, true)
-  let integrationHead
+  let integrationHead = null
+  let conflict = false
   let buildPassed = false
   let imagePassed = false
   let image
@@ -102,14 +103,20 @@ export async function buildSexOSImage(input, outputRoot, proofFile, env = proces
       const merge = await git(base, ['merge', '--no-ff', '-m', `Fax image candidate ${entry.head}`, entry.head])
       if (!merge.ok) {
         await log.write(merge.output + '\n')
-        throw new Error('The frozen commits could not be integrated. See the build log.')
+        const unmerged = await git(base, ['ls-files', '--unmerged'])
+        if (!unmerged.ok || !unmerged.output) throw new Error('The frozen commits could not be integrated. See the build log.')
+        await log.write(`Merge conflict integrating ${entry.head}. Build and packaging were skipped.\n`)
+        conflict = true
+        break
       }
     }
-    const integrated = await git(base, ['rev-parse', 'HEAD'])
-    if (!integrated.ok || !commit(integrated.output)) throw new Error('Could not identify the integration commit.')
-    integrationHead = integrated.output
-    limineDigests = await stageLimine(base, limine)
-    buildPassed = (await run('bash', ['./scripts/entrypoint_build.sh'], base, log, buildEnv)).ok
+    if (!conflict) {
+      const integrated = await git(base, ['rev-parse', 'HEAD'])
+      if (!integrated.ok || !commit(integrated.output)) throw new Error('Could not identify the integration commit.')
+      integrationHead = integrated.output
+      limineDigests = await stageLimine(base, limine)
+      buildPassed = (await run('bash', ['./scripts/entrypoint_build.sh'], base, log, buildEnv)).ok
+    }
     if (buildPassed) {
       imagePassed = (await run('python3', ['scripts/make_boot_image.py', '--root', 'iso_root', '--out', imagePath], base, log, buildEnv)).ok
       if (imagePassed) {
