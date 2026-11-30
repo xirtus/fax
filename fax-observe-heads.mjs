@@ -16,6 +16,7 @@ const pullPattern = /^refs\/pull\/([1-9][0-9]{0,14})\/head$/;
 const fieldsAllowed = (value, fields) => value !== null && typeof value === 'object'
   && !Array.isArray(value) && Object.keys(value).every(key => fields.includes(key));
 const sourceKey = ({ repo, ref }) => `${repo}:${ref}`;
+const imageOrder = run => run.sequence ?? run.createdAt;
 
 function oid(value) {
   return typeof value === 'string' && /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/i.test(value) && !/^0+$/.test(value)
@@ -192,10 +193,10 @@ async function rollForward(client, { projectId }, fetched) {
     // Entry order determines the order in which the worker merges candidates.
     const key = JSON.stringify([baseSource ? sourceKey(baseSource) : baseHead, entries.map(sourceKey)]);
     const latest = batches.get(key);
-    if (!latest || (run.sequence ?? run.createdAt) > (latest.sequence ?? latest.createdAt)) batches.set(key, run);
+    if (!latest || imageOrder(run) > imageOrder(latest)) batches.set(key, run);
   }
   const results = [];
-  for (const run of batches.values()) {
+  for (const run of [...batches.values()].sort((a, b) => imageOrder(a) - imageOrder(b))) {
     if (run.moved && ['queued', 'running', 'passed', 'failed'].includes(run.status)) {
       results.push(await requeueManifest(client, projectId, run, fetched, current));
     }

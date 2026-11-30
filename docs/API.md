@@ -81,6 +81,6 @@ Use `action: "operations"` and `projectId` with these `op` values.
 | `image_fail` | Run `id`, `claim`, frozen `digest`, interruption `note` |
 | `image_cancel` | Run `id` and optional `note` |
 
-An x17 lease expiry or interruption blocks the queue until the operator records reconciliation. The Tether bridge still decides whether it can run a device operation. An image finish can report only the frozen heads and checks. If a head moves during the run, its old proof remains available as history.
+An x17 lease expiry or interruption blocks the queue until the operator records reconciliation. The Tether bridge still decides whether it can run a device operation. An image finish can report only the frozen heads and checks. If a head moves during the run, its old proof remains available as history. Queued manifests whose heads or tracked base have moved remain available by run ID and do not consume a queue slot while stale.
 
 For the smaller native chat response, pass `view: "chat"` to `state`. It omits tasks and returns up to 40 messages with long bodies shortened.

@@ -99,6 +99,20 @@ const digestOf = value => createHash('sha256').update(value).digest('hex');
 const newClaim = () => randomBytes(32).toString('base64url');
 const sourceKey = ({ repo, ref }) => `${repo}:${ref}`;
 
+// The same eligibility rule applies to queue capacity, ordering, and claims.
+const CURRENT_IMAGE = `NOT EXISTS (
+  WITH sources (repo, ref, head) AS (
+    SELECT entry.value ->> '$.repo', entry.value ->> '$.ref', entry.value ->> '$.head'
+    FROM json_each(run.manifest, '$.entries') AS entry
+    UNION ALL
+    SELECT run.manifest ->> '$.baseSource.repo', run.manifest ->> '$.baseSource.ref', run.manifest ->> '$.baseHead'
+    WHERE json_type(run.manifest, '$.baseSource') = 'object'
+  )
+  SELECT 1 FROM sources AS source LEFT JOIN fax_image_heads AS observed
+    ON observed.project_id = run.project_id AND observed.repo = source.repo AND observed.ref = source.ref
+  WHERE observed.head IS NOT source.head
+)`;
+
 function claimant(secret, hash) {
   return typeof secret === 'string' && /^[A-Za-z0-9_-]{43}$/.test(secret)
     && typeof hash === 'string'
@@ -233,9 +247,11 @@ export class Operations {
     const heads = this.imageHeads(projectId);
     const currentHeads = new Map(heads.map(entry => [sourceKey(entry), entry.head]));
     const runs = this.db.prepare(`
-      SELECT rowid AS queue_sequence, * FROM fax_image_runs WHERE project_id = ?
-      ORDER BY CASE status WHEN 'running' THEN 0 WHEN 'queued' THEN 1 ELSE 2 END,
-        CASE WHEN status = 'queued' THEN rowid END, rowid DESC LIMIT 80
+      SELECT run.rowid AS queue_sequence, run.*,
+        CASE WHEN run.status = 'queued' THEN ${CURRENT_IMAGE} ELSE 0 END AS claimable
+      FROM fax_image_runs AS run WHERE run.project_id = ?
+      ORDER BY CASE WHEN status = 'running' THEN 0 WHEN claimable THEN 1 ELSE 2 END,
+        CASE WHEN claimable THEN run.rowid END, run.rowid DESC LIMIT 80
     `).all(projectId).map(row => ({ ...this.describeImage(row, currentHeads), sequence: row.queue_sequence }));
     return {
       x17: { grants, requests, blocked: Boolean(blocking), blockedElsewhere: Boolean(blocking && blocking.project_id !== projectId) },
@@ -516,7 +532,8 @@ export class Operations {
     `).get(projectId, digest, Number(request.dedupeHistory === true));
     if (existing) return { id: existing.id, manifest, digest, ...(request.dedupeHistory && { existing: true }) };
     const queued = this.db.prepare(`
-      SELECT count(*) AS count FROM fax_image_runs WHERE project_id = ? AND status = 'queued'
+      SELECT count(*) AS count FROM fax_image_runs AS run
+      WHERE run.project_id = ? AND run.status = 'queued' AND ${CURRENT_IMAGE}
     `).get(projectId);
     this.check(queued.count < IMAGE_QUEUE_LIMIT, 409, 'The image queue is full.');
     const id = randomUUID();
@@ -560,18 +577,11 @@ export class Operations {
     if (this.db.prepare("SELECT 1 FROM fax_image_runs WHERE owner = ? AND status = 'running'").get(me.username)) {
       return { run: null };
     }
-    const queue = this.db.prepare(`
-      SELECT * FROM fax_image_runs WHERE project_id = ? AND status = 'queued' ORDER BY rowid
-    `).all(projectId);
-    const heads = new Map(this.imageHeads(projectId).map(entry => [sourceKey(entry), entry.head]));
-    let run;
-    for (const row of queue) {
-      const candidate = this.describeImage(row, heads);
-      if (!candidate.moved) {
-        run = candidate;
-        break;
-      }
-    }
+    const run = this.db.prepare(`
+      SELECT id, title, manifest, digest FROM fax_image_runs AS run
+      WHERE run.project_id = ? AND run.status = 'queued' AND ${CURRENT_IMAGE}
+      ORDER BY run.rowid LIMIT 1
+    `).get(projectId);
     if (!run) return { run: null };
     const claim = newClaim();
     const now = this.now();
@@ -579,7 +589,7 @@ export class Operations {
     this.db.prepare(`
       UPDATE fax_image_runs SET status = 'running', owner = ?, claim_hash = ?, expires_at = ?, updated_at = ? WHERE id = ?
     `).run(me.username, digestOf(claim), expiresAt, now, run.id);
-    return { run: { id: run.id, projectId, title: run.title, manifest: run.manifest, digest: run.digest, expiresAt, claim } };
+    return { run: { id: run.id, projectId, title: run.title, manifest: JSON.parse(run.manifest), digest: run.digest, expiresAt, claim } };
   }
 
   getImageRun(_me, projectId, { id }) {

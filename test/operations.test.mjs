@@ -227,3 +227,30 @@ test('moved queued manifests are skipped and stale image claims cannot submit pr
   });
   assert.deepEqual(output, { status: 'failed', moved: false, currentProof: false });
 });
+
+test('head churn preserves queued history without consuming active image slots', t => {
+  const { admin, projectId, operations, register } = setup(t);
+  const operator = operations(admin);
+  const builder = operations(register('builder', [projectId], 'code'));
+  const enqueue = (target, head) => {
+    operator('image_head', { ...target, head });
+    return operator('image_enqueue', { title: 'Boot image', baseHead, entries: [entry(head, target)] });
+  };
+  const historical = enqueue(source, oldHead);
+  for (let number = 1; number <= 45; number++) enqueue(source, number.toString(16).padStart(40, '0'));
+
+  const other = { ...source, ref: 'refs/pull/100/head' };
+  const current = enqueue(other, newHead);
+  const head = enqueue(source, newHead);
+  const runs = operator('state').images.runs;
+  assert.deepEqual(runs.slice(0, 2).map(run => run.id), [current.id, head.id]);
+  assert.equal(runs.filter(run => run.status === 'queued' && !run.moved).length, 2);
+  assert.equal(operator('image_run', { id: historical.id }).run.manifest.entries[0].head, oldHead);
+
+  for (let number = 101; number < 139; number++) enqueue({ ...source, ref: `refs/pull/${number}/head` }, newHead);
+  assert.throws(() => enqueue({ ...source, ref: 'refs/pull/139/head' }, newHead), { status: 409, message: 'The image queue is full.' });
+  const { run } = builder('image_claim');
+  assert.equal(run.id, current.id);
+  assert.equal(run.manifest.entries[0].head, newHead);
+  enqueue({ ...source, ref: 'refs/pull/139/head' }, newHead);
+});

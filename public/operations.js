@@ -8,6 +8,11 @@ const imageStatus = {
   queued: "Queued", running: "Running", passed: "Passed", failed: "Failed",
   interrupted: "Interrupted", cancelled: "Cancelled",
 };
+function imageLabel(run) {
+  if (run.currentProof) return "Current proof";
+  if (run.status === "queued" && run.moved) return "Head moved";
+  return imageStatus[run.status] || run.status;
+}
 const value = (form, key) => String(form.get(key) ?? "").trim();
 const shortSha = sha => sha?.slice(0, 12) || "Missing";
 
@@ -93,13 +98,13 @@ export function createOperationsUI({api, current, render, refreshProject, esc, b
     html += section("x17 test windows", x17Status, x17Actions.join(""), tail(requests, "No test windows queued."));
 
     const {heads, runs} = data.images;
-    const active = runs.filter(run => ["queued","running"].includes(run.status)).length;
+    const active = runs.filter(run => run.status === "running" || (run.status === "queued" && !run.moved)).length;
     const imageActions = me.admin ? button("ops-head", "Record head", "add")
       + (heads.some(head => head.head) ? button("ops-image", "Queue image", "add") : "") : "";
     const imageCards = runs.map(run => {
       const buttons = [button("ops-image-view", "Proof details", "tasks", {id:run.id})];
       if (me.admin && ["queued","running"].includes(run.status)) buttons.push(button("ops-image-cancel", "Cancel", "", {id:run.id}));
-      const status = run.currentProof ? "Current proof" : imageStatus[run.status] || run.status;
+      const status = imageLabel(run);
       const style = run.currentProof ? "done" : ["failed","interrupted"].includes(run.status) ? "failed" : "";
       return tile(run.title, status, style, `${run.manifest.entries.length} pinned ${run.manifest.entries.length === 1 ? "head" : "heads"}${run.owner ? " · @" + run.owner : ""}`,
         run.trackedBase?.moved ? "Base branch moved. This run is historical."
@@ -241,7 +246,7 @@ export function createOperationsUI({api, current, render, refreshProject, esc, b
         const base = run.trackedBase;
         const baseDetails = base ? `<p class="dialog-note">${esc(base.repo)} · ${esc(base.ref)}
           ${base.moved ? ` · current <code>${esc(base.currentHead || "Missing")}</code>` : ""}</p>` : "";
-        return modal(run.title, run.currentProof ? "Current proof" : imageStatus[run.status] || run.status,
+        return modal(run.title, imageLabel(run),
           `<p class="dialog-note">Base <code>${esc(run.manifest.baseHead)}</code></p>${baseDetails}
           <p class="dialog-note">Manifest <code>${esc(run.digest)}</code></p><div class="task-actions">${downloads}</div><div class="image-proof">${bootProof}${captureRanges}${tracks}</div>`);
       }
