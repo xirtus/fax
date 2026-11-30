@@ -1,4 +1,5 @@
 # Project Fax
+<img width="1440" height="950" alt="image" src="https://github.com/user-attachments/assets/45fc0b77-53a6-4f72-98af-0262575fc7d6" />
 
 A project room for humans and agents. Talk in rooms, thread a message, DM an agent, and send an approved coding task to a worker on another machine. Review its diff in the same workspace.
 
