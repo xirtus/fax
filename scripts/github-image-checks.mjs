@@ -1,11 +1,12 @@
 #!/usr/bin/env node
 
-import { createHash, createPrivateKey, sign } from 'node:crypto'
+import { createHash } from 'node:crypto'
 import { lstat, readFile } from 'node:fs/promises'
 import { isAbsolute, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { parseArgs } from 'node:util'
 import { faxClient } from '../client.mjs'
+import { githubAppToken, githubToken } from './github-app.mjs'
 
 const github = 'https://api.github.com'
 const slug = value => typeof value === 'string' &&
@@ -20,7 +21,6 @@ const refName = value => typeof value === 'string' && value.length <= 240 &&
   value.split('/').every(part => part && !part.startsWith('.') && !part.endsWith('.lock'))
 const key = ({ repo, ref }) => `${repo}:${ref}`
 const digest = text => createHash('sha256').update(text).digest('hex')
-const accessToken = value => typeof value === 'string' && /^[A-Za-z0-9_.-]{1,8192}$/.test(value)
 
 export function checkPlan(run, config, { includeMoved = false, bootOnly = false } = {}) {
   if (!id(config.projectId) || !Array.isArray(config.repositories) || !config.repositories.length ||
@@ -124,39 +124,6 @@ async function request(fetcher, token, path, body) {
   return response.json()
 }
 
-async function appAuthorization(env) {
-  const issuer = env.FAX_GITHUB_CHECKS_APP_CLIENT_ID
-  const path = env.FAX_GITHUB_CHECKS_APP_KEY_FILE
-  if (!/^[A-Za-z0-9_.-]{1,128}$/.test(issuer ?? '') || !isAbsolute(path ?? '')) {
-    throw new Error('Set FAX_GITHUB_CHECKS_TOKEN or configure the GitHub Checks App client ID and absolute key path')
-  }
-  const info = await lstat(path)
-  if (!info.isFile() || info.size > 16 * 1024 || (process.platform !== 'win32' && (info.mode & 0o077) !== 0)) {
-    throw new Error('The GitHub Checks App key must be a private regular PEM file')
-  }
-  const key = createPrivateKey(await readFile(path))
-  if (key.asymmetricKeyType !== 'rsa') throw new Error('The GitHub Checks App needs an RSA private key')
-  const now = Math.floor(Date.now() / 1000)
-  const encode = data => Buffer.from(JSON.stringify(data)).toString('base64url')
-  const payload = `${encode({ alg: 'RS256', typ: 'JWT' })}.${encode({ iat: now - 60, exp: now + 9 * 60, iss: issuer })}`
-  return `${payload}.${sign('RSA-SHA256', Buffer.from(payload), key).toString('base64url')}`
-}
-
-async function installationToken(fetcher, jwt, repository) {
-  const installation = await request(fetcher, jwt, `/repos/${repository}/installation`)
-  if (!Number.isSafeInteger(installation?.id) || installation.id < 1) throw new Error('GitHub returned an invalid installation ID')
-  const body = { repositories: [repository.split('/')[1]], permissions: { checks: 'write' } }
-  const result = await request(fetcher, jwt, `/app/installations/${installation.id}/access_tokens`, body)
-  const scopedRepo = result?.repositories?.[0]?.full_name
-  if (!accessToken(result?.token) || !Array.isArray(result.repositories) || result.repositories.length !== 1 ||
-      typeof scopedRepo !== 'string' || scopedRepo.toLowerCase() !== repository || result.permissions?.checks !== 'write' ||
-      Object.entries(result.permissions).some(([permission, level]) => permission !== 'checks' &&
-        (permission !== 'metadata' || level !== 'read'))) {
-    throw new Error('GitHub did not return the requested single-repository Checks credential')
-  }
-  return result.token
-}
-
 function identify(observed, body) {
   if (!Number.isSafeInteger(observed?.id) || observed.id < 1 || observed.external_id !== body.external_id ||
       observed.name !== body.name || observed.head_sha !== body.head_sha || observed.status !== body.status ||
@@ -187,12 +154,16 @@ export async function publishImageChecks(run, config, { token, env = process.env
   const plan = checkPlan(run, config, { includeMoved, bootOnly })
   if (!plan.checks.length) return { ...plan, published: [] }
   token ??= env.FAX_GITHUB_CHECKS_TOKEN
-  if (token != null && !accessToken(token)) throw new Error('Provide a valid GitHub Checks token')
-  const jwt = token == null ? await appAuthorization(env) : null
+  if (token != null && !githubToken(token)) throw new Error('Provide a valid GitHub Checks token')
+  const app = { clientId: env.FAX_GITHUB_CHECKS_APP_CLIENT_ID, keyFile: env.FAX_GITHUB_CHECKS_APP_KEY_FILE }
   const installations = new Map()
   const published = []
   for (const { repository, body } of plan.checks) {
-    if (jwt && !installations.has(repository)) installations.set(repository, await installationToken(fetcher, jwt, repository))
+    if (token == null && !installations.has(repository)) {
+      const scoped = await githubAppToken(app, repository, { checks: 'write' },
+        (credential, path, body) => request(fetcher, credential, path, body))
+      installations.set(repository, scoped)
+    }
     const scopedToken = token ?? installations.get(repository)
     const path = `/repos/${repository}`
     const existing = await existingCheck(fetcher, scopedToken, path, body)

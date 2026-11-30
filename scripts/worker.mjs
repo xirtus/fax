@@ -129,9 +129,9 @@ function settings(env, args) {
     throw new Error('Set FAX_WORKSPACES to a JSON object mapping project IDs to absolute repository paths')
   }
   const gitPolicies = readGitPolicies(usesCheckout ? env.FAX_GIT_PROJECTS : undefined, env, workspaces)
-  const publishProjectIds = [...gitPolicies].filter(([, policy]) => policy.publish && policy.token).map(([id]) => id)
+  const publishProjectIds = [...gitPolicies].filter(([, policy]) => policy.publish && (policy.githubApp || policy.token)).map(([id]) => id)
   if (modes.includes('publish') && publishProjectIds.length === 0) {
-    throw new Error('Publish mode needs a project policy with publish enabled and a scoped GitHub token')
+    throw new Error('Publish mode needs a project policy with publish enabled and a GitHub App or scoped token')
   }
   const controlPort = Number(env.FAX_TETHER_CONTROL_PORT || '7179')
   if (modes.includes('device') && (!Number.isInteger(controlPort) || controlPort < 1 || controlPort > 65535)) {

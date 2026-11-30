@@ -103,7 +103,7 @@ test('the Checks App mints and uses a credential for only the tested repository'
   assert.equal(mints, 1)
   assert.equal(writes, 2)
   scope = { ...scope, contents: 'write' }
-  await assert.rejects(publishImageChecks(fixture(), config, { env, fetcher }), /single-repository Checks credential/)
+  await assert.rejects(publishImageChecks(fixture(), config, { env, fetcher }), /single-repository credential/)
   assert.equal(writes, 2)
 })
 

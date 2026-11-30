@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import { execFile } from 'node:child_process'
+import { generateKeyPairSync } from 'node:crypto'
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -63,6 +64,56 @@ test('branch-backed worker binds each revision to its precise reviewed parent', 
   await assert.rejects(prepareRun(git, repo.checkout, repo.policy, { ...request, repository: 'unapproved/project' }, signal),
     /does not match/)
   assert.equal(await readFile(join(repo.checkout, 'hello.txt'), 'utf8'), 'original\n')
+})
+
+test('GitHub App publication delivers only the approved commit using a repository-scoped credential', async t => {
+  const repo = await fixture(t)
+  const first = await edit(repo, repo.assignment, 'first', 'approved edit\n')
+  const { baseSha, headSha } = first.metadata
+  const keyFile = join(repo.root, 'app.pem')
+  const { privateKey } = generateKeyPairSync('rsa', { modulusLength: 2048 })
+  await writeFile(keyFile, privateKey.export({ type: 'pkcs1', format: 'pem' }), { mode: 0o600 })
+  const githubApp = { clientId: 'Iv1.fixture', keyFile }
+  const policy = readGitPolicies(JSON.stringify({ proj: { repository, baseBranch: 'main', publish: true, githubApp } }),
+    {}, { proj: repo.checkout }).get('proj')
+  const task = { title: 'Reviewed greeting', git: { ...repo.assignment, baseSha, expectedSha: headSha } }
+  const scoped = 'ghs_123_e30.e30.fixture'
+  let pushes = 0
+  let grantRepo = repository
+  const fetcher = async (href, options) => {
+    const url = new URL(href)
+    assert.equal(url.origin, 'https://api.github.com')
+    if (url.pathname.endsWith('/installation')) {
+      assert.equal(url.pathname, `/repos/${repository}/installation`)
+      assert.match(options.headers.Authorization, /^Bearer ey[A-Za-z0-9_-]+\./)
+      return Response.json({ id: 123 })
+    }
+    if (url.pathname.endsWith('/access_tokens')) {
+      assert.equal(url.pathname, '/app/installations/123/access_tokens')
+      const body = JSON.parse(options.body)
+      assert.deepEqual(body, { repositories: ['fax-fixture'], permissions: { contents: 'write', pull_requests: 'write' } })
+      return Response.json({ token: scoped, repositories: [{ full_name: grantRepo }], permissions: body.permissions })
+    }
+    assert.equal(options.headers.Authorization, `Bearer ${scoped}`)
+    assert.equal(url.pathname, `/repos/${repository}/pulls`)
+    if (options.method !== 'POST') return Response.json([])
+    assert.equal(JSON.parse(options.body).draft, true)
+    return Response.json({ draft: true, html_url: `https://github.com/${repository}/pull/7`,
+      head: { ref: branch, sha: headSha, repo: { full_name: repository } },
+      base: { ref: 'main', repo: { full_name: repository } } })
+  }
+  const push = async (_git, checkout, run, secret) => {
+    assert.equal(checkout, repo.checkout)
+    assert.equal(run.expectedSha, headSha)
+    assert.equal(secret, scoped)
+    pushes += 1
+  }
+  const published = await publishRun(git, repo.checkout, policy, task, signal, { fetcher, push })
+  assert.equal(published.headSha, headSha)
+  assert.equal(pushes, 1)
+  grantRepo = 'unapproved/fax-fixture'
+  await assert.rejects(publishRun(git, repo.checkout, policy, task, signal, { fetcher, push }), /single-repository credential/)
+  assert.equal(pushes, 1)
 })
 
 test('an acknowledged exact commit recovers from its receipt without changing an unacknowledged branch', async t => {

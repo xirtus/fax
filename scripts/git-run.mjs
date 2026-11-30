@@ -1,6 +1,7 @@
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { githubAppToken, githubToken, validGitHubApp } from './github-app.mjs'
 
 const githubApi = 'https://api.github.com'
 const shaPattern = /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/
@@ -37,11 +38,15 @@ export function readGitPolicies(raw, env, workspaces) {
       throw new Error('githubTokenEnv must name FAX_GITHUB_TOKEN or a suffixed FAX_GITHUB_TOKEN variable')
     }
     const token = env[tokenEnv]
-    if (token && !/^[A-Za-z0-9_-]{1,512}$/.test(token)) {
+    if (token && !githubToken(token)) {
       throw new Error('GitHub token has an invalid format')
     }
+    const githubApp = policy.githubApp
+    if (githubApp != null && !validGitHubApp(githubApp)) {
+      throw new Error('githubApp needs a clientId and an absolute keyFile')
+    }
     policies.set(id, { repository: policy.repository.toLowerCase(), baseBranch: policy.baseBranch,
-      publish: policy.publish === true, token })
+      publish: policy.publish === true, token, githubApp })
   }
   return policies
 }
@@ -234,20 +239,25 @@ export async function pushGitHub(git, checkout, run, secret, signal) {
 export async function publishRun(git, checkout, policy, task, signal, {
   fetcher = fetch, push = pushGitHub, restore,
 } = {}) {
-  if (!policy?.publish || !policy.token) throw new Error('GitHub publishing is not enabled for this local project')
+  if (!policy?.publish || !(policy.githubApp || policy.token)) throw new Error('GitHub publishing is not enabled for this local project')
   if (!task.git?.expectedSha || !task.git?.baseSha) throw new Error('Publishing requires an exact reviewed commit and its original base')
   const run = await prepareRun(git, checkout, policy, task.git, signal, { restore })
   const { repository, baseBranch, baseSha, runBranch, expectedSha } = run
   if (baseSha === expectedSha) throw new Error('This run has no new commit to publish')
+  const token = policy.githubApp
+    ? await githubAppToken(policy.githubApp, repository, { contents: 'write', pull_requests: 'write' },
+      (credential, path, body) => githubRequest(fetcher, credential, githubApi + path, signal,
+        body ? { method: 'POST', body: JSON.stringify(body) } : {}))
+    : policy.token
   const query = new URLSearchParams({ state: 'open', head: `${repository.split('/')[0]}:${runBranch}`, base: baseBranch })
   const collection = `${githubApi}/repos/${repository}/pulls`
-  const existing = await githubRequest(fetcher, policy.token, `${collection}?${query}`, signal)
+  const existing = await githubRequest(fetcher, token, `${collection}?${query}`, signal)
   if (!Array.isArray(existing) || existing.length > 1) throw new Error('GitHub returned ambiguous pull requests for this run')
   if (existing.length) linkedDraft(existing[0], repository, baseBranch, runBranch)
-  await push(git, checkout, run, policy.token, signal)
+  await push(git, checkout, run, token, signal)
   const published = existing.length
-    ? (await githubRequest(fetcher, policy.token, `${collection}?${query}`, signal))[0]
-    : await githubRequest(fetcher, policy.token, collection, signal, {
+    ? (await githubRequest(fetcher, token, `${collection}?${query}`, signal))[0]
+    : await githubRequest(fetcher, token, collection, signal, {
       method: 'POST',
       body: JSON.stringify({ title: task.title.slice(0, 140), head: runBranch, base: baseBranch, draft: true,
         body: 'Published from an approved Project Fax review.' }),
