@@ -125,16 +125,8 @@ function conflict(error) {
   return error?.status === 409 || /^Fax HTTP 409\b/.test(error?.message ?? '');
 }
 
-async function rollForward(client, { projectId }, fetched) {
+async function requeueManifest(client, projectId, prior, fetched, current) {
   try {
-    const state = await operation(client, projectId, 'state');
-    const current = observedHeads(state);
-    if (!Array.isArray(state.images.runs)) throw new Error('Fax did not return its image runs.');
-    const prior = state.images.runs
-      .filter(run => run?.moved === true && ['queued', 'running', 'passed', 'failed'].includes(run.status))
-      .sort((a, b) => b.createdAt - a.createdAt)[0];
-    if (!prior) return { status: 'skipped', reason: 'No moved image manifest is available.' };
-
     const baseHead = oid(prior.manifest?.baseHead);
     if (!baseHead || !Array.isArray(prior.manifest?.entries) || !prior.manifest.entries.length) {
       throw new Error('Fax returned an invalid moved manifest.');
@@ -176,10 +168,42 @@ async function rollForward(client, { projectId }, fetched) {
   } catch (error) {
     return {
       status: 'error',
+      previousId: prior.id,
       reason: conflict(error) ? 'Fax could not queue the latest manifest against the current heads.'
         : 'Fax could not confirm the moved manifest was requeued.',
     };
   }
+}
+
+async function rollForward(client, { projectId }, fetched) {
+  let state;
+  let current;
+  try {
+    state = await operation(client, projectId, 'state');
+    current = observedHeads(state);
+    if (!Array.isArray(state.images.runs)) throw new Error('Fax did not return its image runs.');
+  } catch {
+    return { status: 'error', reason: 'Fax could not read the current image queue.' };
+  }
+
+  const batches = new Map();
+  for (const run of state.images.runs) {
+    const { baseSource, baseHead, entries } = run.manifest;
+    // Entry order determines the order in which the worker merges candidates.
+    const key = JSON.stringify([baseSource ? sourceKey(baseSource) : baseHead, entries.map(sourceKey)]);
+    const latest = batches.get(key);
+    if (!latest || (run.sequence ?? run.createdAt) > (latest.sequence ?? latest.createdAt)) batches.set(key, run);
+  }
+  const results = [];
+  for (const run of batches.values()) {
+    if (run.moved && ['queued', 'running', 'passed', 'failed'].includes(run.status)) {
+      results.push(await requeueManifest(client, projectId, run, fetched, current));
+    }
+  }
+  if (results.length === 0) return { status: 'skipped', reason: 'No moved image manifest is available.' };
+  if (results.length === 1) return results[0];
+  const status = ['error', 'queued', 'existing', 'skipped'].find(value => results.some(result => result.status === value));
+  return { status, results };
 }
 
 export async function observeHeads(client, rawConfig, { token, fetcher = fetch } = {}) {
@@ -220,7 +244,7 @@ export async function observeHeads(client, rawConfig, { token, fetcher = fetch }
   }
   const complete = fetched.size === config.sources.length;
   const requeue = config.requeueMoved
-    ? complete ? await rollForward(client, config, fetched) : { status: 'skipped', reason: 'Some configured heads could not be confirmed.' }
+    ? fetched.size ? await rollForward(client, config, fetched) : { status: 'skipped', reason: 'No configured heads could be confirmed.' }
     : { status: 'disabled' };
   return { projectId, complete, observations, requeue };
 }

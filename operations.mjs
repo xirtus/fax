@@ -233,10 +233,10 @@ export class Operations {
     const heads = this.imageHeads(projectId);
     const currentHeads = new Map(heads.map(entry => [sourceKey(entry), entry.head]));
     const runs = this.db.prepare(`
-      SELECT * FROM fax_image_runs WHERE project_id = ?
+      SELECT rowid AS queue_sequence, * FROM fax_image_runs WHERE project_id = ?
       ORDER BY CASE status WHEN 'running' THEN 0 WHEN 'queued' THEN 1 ELSE 2 END,
         CASE WHEN status = 'queued' THEN rowid END, rowid DESC LIMIT 80
-    `).all(projectId).map(row => this.describeImage(row, currentHeads));
+    `).all(projectId).map(row => ({ ...this.describeImage(row, currentHeads), sequence: row.queue_sequence }));
     return {
       x17: { grants, requests, blocked: Boolean(blocking), blockedElsewhere: Boolean(blocking && blocking.project_id !== projectId) },
       images: { heads, runs, supportsTrackedBase: true },

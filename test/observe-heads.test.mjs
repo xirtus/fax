@@ -10,9 +10,9 @@ const newer = 'd'.repeat(40);
 const pull = { repo: 'xirtus/sexos', ref: 'refs/pull/42/head' };
 const branch = { repo: 'xirtus/sexos', ref: 'refs/heads/topic/Feature' };
 
-function githubPull(head, base = baseHead, state = 'open') {
+function githubPull(head, base = baseHead, state = 'open', number = 42) {
   return Response.json({
-    number: 42, state, head: { sha: head, repo: { full_name: 'another-owner/sexos' } },
+    number, state, head: { sha: head, repo: { full_name: 'another-owner/sexos' } },
     base: { sha: base, repo: { full_name: 'Xirtus/SexOS' } },
   });
 }
@@ -138,7 +138,7 @@ test('rolls a moved manifest forward only once, including when its replacement h
   assert.equal(run.id, first.requeue.id);
   assert.deepEqual(run.manifest, { baseHead, entries: [{ ...pull, head: moved, checks: ['Boot', 'Bench'] }] });
   const second = await observeHeads(client, setting, { fetcher });
-  assert.deepEqual(second.requeue, { status: 'existing', id: run.id, previousId: old.id });
+  assert.equal(second.requeue.status, 'skipped');
 
   operation('image_finish', {
     id: run.id, claim: run.claim, digest: run.digest,
@@ -150,6 +150,49 @@ test('rolls a moved manifest forward only once, including when its replacement h
   assert.equal(runs.length, 2);
   assert.equal(runs.find(item => item.id === old.id).moved, true);
   assert.equal(runs.find(item => item.id === run.id).currentProof, true);
+});
+
+test('follows independent batches using their latest checklists despite unrelated GitHub failures', async t => {
+  const { client, config, operation, setHead, image } = setup(t);
+  const other = { ...pull, ref: 'refs/pull/43/head' };
+  const unavailable = { ...pull, ref: 'refs/pull/44/head' };
+  for (const source of [pull, other, unavailable]) setHead(source, original);
+  image(pull, original);
+  const first = operation('image_enqueue', { title: 'Updated checks', baseHead,
+    entries: [{ ...pull, head: original, checks: ['Reboot'] }] });
+  const second = image(other, original);
+  image(unavailable, original);
+  setHead(unavailable, newer);
+
+  const settings = { ...config, sources: [pull, other, unavailable], requeueMoved: true };
+  const fetcher = async url => {
+    const number = Number(url.split('/').at(-1));
+    return number === 44 ? new Response(null, { status: 503 }) : githubPull(moved, baseHead, 'open', number);
+  };
+  const report = await observeHeads(client, settings, { fetcher });
+  assert.equal(report.complete, false);
+  assert.equal(report.requeue.status, 'queued');
+  const queued = report.requeue.results.filter(result => result.status === 'queued');
+  assert.deepEqual(queued.map(result => result.previousId), [first.id, second.id]);
+  assert.equal(report.requeue.results.filter(result => result.status === 'skipped').length, 1);
+  assert.deepEqual(operation('image_run', { id: queued[0].id }).run.manifest.entries,
+    [{ ...pull, head: moved, checks: ['Reboot'] }]);
+  assert.equal((await observeHeads(client, settings, { fetcher })).requeue.status, 'skipped');
+  assert.equal(operation('state').images.runs.length, 6);
+});
+
+test('a cancelled latest manifest does not revive an earlier batch', async t => {
+  const { client, config, operation, setHead, image } = setup(t);
+  setHead(pull, original);
+  image(pull, original);
+  const latest = operation('image_enqueue', { title: 'Updated checks', baseHead,
+    entries: [{ ...pull, head: original, checks: ['Reboot'] }] });
+  operation('image_cancel', { id: latest.id });
+  const report = await observeHeads(client, { ...config, requeueMoved: true }, {
+    fetcher: async () => githubPull(moved),
+  });
+  assert.equal(report.requeue.status, 'skipped');
+  assert.equal(operation('state').images.runs.length, 2);
 });
 
 test('a closed pull request withdraws its current head and preserves historical results', async t => {
@@ -217,7 +260,7 @@ test('a moved PR base and a branch-only manifest stay off automatic rollforward'
   });
   assert.equal(branchReport.complete, true);
   assert.equal(branchReport.requeue.status, 'skipped');
-  assert.match(branchReport.requeue.reason, /PR base is needed/);
+  assert.ok(branchReport.requeue.results.some(result => /PR base is needed/.test(result.reason)));
   assert.ok(calls.every(call => call.op !== 'image_enqueue'));
   assert.equal(operation('state').images.runs.length, 2);
 });
