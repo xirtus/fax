@@ -93,7 +93,7 @@ export class Store {
 
   operation(me, request) {
     const result = this.operations.execute(me, request);
-    if (!result.existing && !['state', 'x17_renew', 'image_renew'].includes(request.op)
+    if (!result.existing && !['state', 'image_run', 'x17_renew', 'image_renew'].includes(request.op)
       && (request.op !== 'x17_claim' || result.lease)
       && (request.op !== 'image_claim' || result.run)) {
       const target = result.id ?? result.lease?.id ?? result.run?.id ?? request.id ?? request.username;

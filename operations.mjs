@@ -124,6 +124,7 @@ export class Operations {
       x17_cancel: this.cancelX17,
       x17_reconcile: this.reconcileX17,
       image_head: this.updateHead,
+      image_run: this.getImageRun,
       image_enqueue: this.enqueueImage,
       image_claim: this.claimImage,
       image_renew: this.renewImage,
@@ -471,6 +472,12 @@ export class Operations {
       UPDATE fax_image_runs SET status = 'running', owner = ?, claim_hash = ?, expires_at = ?, updated_at = ? WHERE id = ?
     `).run(me.username, digestOf(claim), expiresAt, now, run.id);
     return { run: { id: run.id, projectId, title: run.title, manifest: run.manifest, digest: run.digest, expiresAt, claim } };
+  }
+
+  getImageRun(_me, projectId, { id }) {
+    const row = this.imageRequest(projectId, id);
+    const heads = this.imageHeads(projectId);
+    return { run: this.describeImage(row, new Map(heads.map(entry => [sourceKey(entry), entry.head]))) };
   }
 
   imageRequest(projectId, id) {

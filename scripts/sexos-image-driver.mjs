@@ -1,9 +1,10 @@
 import { spawn } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { createReadStream } from 'node:fs'
-import { mkdir, open, readFile, realpath, stat, writeFile } from 'node:fs/promises'
+import { lstat, mkdir, open, readFile, realpath, stat, writeFile } from 'node:fs/promises'
 import { isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { pathToFileURL } from 'node:url'
+import { parseArgs } from 'node:util'
 import { workerChildEnvironment } from './child-process.mjs'
 
 const commit = value => typeof value === 'string' && /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(value)
@@ -23,7 +24,35 @@ async function run(file, args, cwd, log, env, capture = false) {
   })
 }
 
-export async function buildSexOSImage(input, outputRoot, proofFile, env = process.env) {
+const limineFiles = ['limine', 'limine-bios-cd.bin', 'limine-uefi-cd.bin', 'limine-bios.sys']
+
+async function stageLimine(base, manifest) {
+  if (manifest == null) return undefined
+  if (typeof manifest.directory !== 'string' || !isAbsolute(manifest.directory) ||
+      Object.keys(manifest.sha256 ?? {}).length !== limineFiles.length) {
+    throw new Error('The Limine manifest needs an absolute directory and SHA-256 for each build input.')
+  }
+  const inputs = []
+  for (const name of limineFiles) {
+    const source = join(manifest.directory, name)
+    const file = await lstat(source)
+    if (!file.isFile() || file.size === 0 || file.size > 16 * 1024 ** 2) {
+      throw new Error(`Limine input ${name} must be a nonempty regular file under 16 MiB.`)
+    }
+    const bytes = await readFile(source)
+    const sha256 = createHash('sha256').update(bytes).digest('hex')
+    if (sha256 !== manifest.sha256[name]) throw new Error(`Limine input ${name} does not match the pinned SHA-256.`)
+    inputs.push({ name, bytes, sha256 })
+  }
+  const target = join(base, 'limine')
+  await mkdir(target)
+  for (const { name, bytes } of inputs) {
+    await writeFile(join(target, name), bytes, { flag: 'wx', mode: name === 'limine' ? 0o700 : 0o600 })
+  }
+  return Object.fromEntries(inputs.map(({ name, sha256 }) => [name, sha256]))
+}
+
+export async function buildSexOSImage(input, outputRoot, proofFile, env = process.env, { limine } = {}) {
   if (input?.version !== 1 || !/^[0-9a-zA-Z_-]{8,80}$/.test(input.id ?? '') || !/^[0-9a-f]{64}$/.test(input.digest ?? '')
       || typeof input.baseRepository !== 'string' || !commit(input.baseHead) || !isAbsolute(input.baseWorktree ?? '')
       || !isAbsolute(outputRoot ?? '') || !isAbsolute(proofFile ?? '')
@@ -59,6 +88,7 @@ export async function buildSexOSImage(input, outputRoot, proofFile, env = proces
   let buildPassed = false
   let imagePassed = false
   let image
+  let limineDigests
   try {
     const baseHead = await git(base, ['rev-parse', 'HEAD'])
     const clean = await git(base, ['status', '--porcelain'])
@@ -78,6 +108,7 @@ export async function buildSexOSImage(input, outputRoot, proofFile, env = proces
     const integrated = await git(base, ['rev-parse', 'HEAD'])
     if (!integrated.ok || !commit(integrated.output)) throw new Error('Could not identify the integration commit.')
     integrationHead = integrated.output
+    limineDigests = await stageLimine(base, limine)
     buildPassed = (await run('bash', ['./scripts/entrypoint_build.sh'], base, log, buildEnv)).ok
     if (buildPassed) {
       imagePassed = (await run('python3', ['scripts/make_boot_image.py', '--root', 'iso_root', '--out', imagePath], base, log, buildEnv)).ok
@@ -94,7 +125,7 @@ export async function buildSexOSImage(input, outputRoot, proofFile, env = proces
   }
   const checks = { 'sexos-build': buildPassed, 'boot-image': imagePassed }
   const format = { id: input.id, digest: input.digest, baseHead: input.baseHead, integrationHead,
-    entries: input.entries.map(({ repo, ref, head }) => ({ repo, ref, head })), checks, image: image ?? null }
+    entries: input.entries.map(({ repo, ref, head }) => ({ repo, ref, head })), limine: limineDigests, checks, image: image ?? null }
   await writeFile(join(output, 'receipt.json'), JSON.stringify(format, null, 2) + '\n', { mode: 0o600, flag: 'wx' })
   const results = input.entries.map(({ repo, ref, head, checks: names }) => ({
     repo, ref, head, checks: names.map(name => ({ name, passed: checks[name] })), log: `Local build receipt ${input.id}/build.log`,
@@ -105,10 +136,14 @@ export async function buildSexOSImage(input, outputRoot, proofFile, env = proces
 
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
   async function main() {
-    const [flag, out, ...extra] = process.argv.slice(2)
-    if (flag !== '--out' || !out || extra.length) throw new Error('Usage: node sexos-image-driver.mjs --out /absolute/result-directory')
+    const { values } = parseArgs({ options: { out: { type: 'string' }, 'limine-manifest': { type: 'string' } } })
+    const manifest = values['limine-manifest']
+    if (!values.out || (manifest && !isAbsolute(manifest))) {
+      throw new Error('Usage: node sexos-image-driver.mjs --out /absolute/results [--limine-manifest /absolute/limine.json]')
+    }
+    const limine = manifest ? JSON.parse(await readFile(manifest, 'utf8')) : undefined
     const input = JSON.parse(await readFile(process.env.FAX_IMAGE_INPUT, 'utf8'))
-    const receipt = await buildSexOSImage(input, out, process.env.FAX_IMAGE_PROOF)
+    const receipt = await buildSexOSImage(input, values.out, process.env.FAX_IMAGE_PROOF, process.env, { limine })
     console.log(`Retained SexOS build receipt under ${receipt.id}.`)
   }
   main().catch(error => {

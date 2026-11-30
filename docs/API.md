@@ -74,6 +74,7 @@ Use `action: "operations"` and `projectId` with these `op` values.
 | `x17_cancel` / `x17_reconcile` | Request `id` and optional cancellation note or required reconciliation `note` |
 | `image_head` | `repo`, `ref`, `head`, optional `expectedHead` for compare-and-set |
 | `image_enqueue` | `title`, exact `baseHead`, and `entries: [{repo, ref, head, checks}]` |
+| `image_run` | Exact run `id`. Returns the run, current-head state, proof, and associated artifact IDs |
 | `image_claim` | Returns the next current run, claim, and frozen manifest digest |
 | `image_renew` | Run `id` and `claim` |
 | `image_finish` | Run `id`, `claim`, frozen `digest`, `results: [{repo, ref, head, checks: [{name, passed}], log?}]`, and optional `artifacts: {receipt,log,bootImage?}` with verified file IDs |

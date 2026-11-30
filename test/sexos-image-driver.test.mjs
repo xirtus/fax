@@ -48,9 +48,17 @@ test('SexOS driver integrates frozen heads and records the image and check evide
   await assert.rejects(buildSexOSImage({ ...manifest, id: 'image-invalid', entries: [
     { ...entries[0], checks: ['x17-boot'] },
   ] }, output, join(root, 'invalid.json')), /supports the sexos-build and boot-image checks/)
+  const limine = { directory: join(root, 'limine-inputs'), sha256: {} }
+  await mkdir(limine.directory)
+  for (const file of ['limine', 'limine-bios-cd.bin', 'limine-uefi-cd.bin', 'limine-bios.sys']) {
+    await writeFile(join(limine.directory, file), file)
+    limine.sha256[file] = createHash('sha256').update(file).digest('hex')
+  }
   const proofPath = join(root, 'proof.json')
   const receipt = await buildSexOSImage(manifest, output, proofPath,
-    { ...process.env, DEEPSEEK_API_KEY: 'fixture-must-not-enter-build' })
+    { ...process.env, DEEPSEEK_API_KEY: 'fixture-must-not-enter-build' }, { limine })
+  assert.deepEqual(receipt.limine, limine.sha256)
+  assert.equal(await readFile(join(baseWorktree, 'limine', 'limine-bios.sys'), 'utf8'), 'limine-bios.sys')
   assert.notEqual(receipt.integrationHead, head0)
   for (const entry of entries) await git(['merge-base', '--is-ancestor', entry.head, receipt.integrationHead], baseWorktree)
   const image = await readFile(join(output, manifest.id, receipt.image.name))
@@ -60,4 +68,9 @@ test('SexOS driver integrates frozen heads and records the image and check evide
   assert.equal(proof.digest, digest)
   assert.deepEqual(proof.results.map(({ head, checks }) => [head, checks.every(check => check.passed)]),
     entries.map(({ head }) => [head, true]))
+  const pristine = join(root, 'pristine')
+  await git(['worktree', 'add', '--detach', pristine, head0])
+  const bad = { ...limine, sha256: { ...limine.sha256, limine: '0'.repeat(64) } }
+  await assert.rejects(buildSexOSImage({ ...manifest, id: 'image-bad-limine', baseWorktree: pristine },
+    output, join(root, 'bad-proof.json'), process.env, { limine: bad }), /does not match the pinned SHA-256/)
 })
