@@ -194,9 +194,12 @@ export function createOperationsUI({api, current, render, refreshProject, esc, b
             ${track.moved ? `<p>Observed <code>${esc(track.currentHead || "Missing")}</code></p>` : ""}<ul>${checks}</ul>
             ${result?.log ? `<p>Evidence <code>${esc(result.log)}</code></p>` : ""}</article>`;
         }).join("");
+        const downloads = Object.entries({ receipt: "Build receipt", log: "Build log", bootImage: "Unsigned boot image" })
+          .filter(([kind]) => run.artifacts?.[kind])
+          .map(([kind, label]) => button("download", label, "download", { id:run.artifacts[kind] })).join("");
         return modal(run.title, run.currentProof ? "Current proof" : imageStatus[run.status] || run.status,
           `<p class="dialog-note">Base <code>${esc(run.manifest.baseHead)}</code></p>
-          <p class="dialog-note">Manifest <code>${esc(run.digest)}</code></p><div class="image-proof">${tracks}</div>`);
+          <p class="dialog-note">Manifest <code>${esc(run.digest)}</code></p><div class="task-actions">${downloads}</div><div class="image-proof">${tracks}</div>`);
       }
     }
   }

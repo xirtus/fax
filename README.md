@@ -138,3 +138,6 @@ On a Linux runner with the SexOS build prerequisites, Fax includes a driver for 
 ```
 
 Queue the named checks `sexos-build` and `boot-image`. The driver merges the pinned commits from the same SexOS repository, runs `scripts/entrypoint_build.sh`, then packs `sexos-boot.img` using the checkout's `scripts/make_boot_image.py`. It keeps the integration commit, SHA-256 image digest, image, and build log by run ID, outside the worker's disposable worktrees. These checks prove the build and package steps. Release signing and x17 verification use their own approvals and evidence.
+
+
+To make the receipt, build log, and unsigned image available to the project, set `sexosOutputRoot` in the image worker config to the same directory passed to the driver. Fax verifies the receipt against the pinned manifest and uploads the image against its recorded digest before settling the build. Authorized members can download the files from the run's **Proof details**. Leave this field unset when build evidence needs to stay on the runner.

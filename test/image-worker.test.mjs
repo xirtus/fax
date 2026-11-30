@@ -33,8 +33,10 @@ test('image worker checks out exact heads and refuses stale proof or a ref moved
   const head = await commit('candidate')
   await git(['clone', '-q', '--bare', checkout, mirror], root)
 
+  const evidence = join(root, 'evidence')
+  await mkdir(evidence)
   const admin = makeToken()
-  const store = new Store(':memory:', admin)
+  const store = new Store(':memory:', admin, { artifactPath: join(root, 'artifacts') })
   const server = createFaxServer(store)
   server.listen(0, '127.0.0.1')
   await once(server, 'listening')
@@ -43,6 +45,7 @@ test('image worker checks out exact heads and refuses stale proof or a ref moved
       server.close(resolve)
       server.closeAllConnections()
     })
+    store.artifacts.close()
     store.db.close()
   })
   const base = `http://127.0.0.1:${server.address().port}`
@@ -64,14 +67,16 @@ test('image worker checks out exact heads and refuses stale proof or a ref moved
   const operations = (op, fields) => call('operations', { op, projectId, ...fields })
   await operations('image_head', { repo, ref, head })
   const enqueue = () => operations('image_enqueue', {
-    title: 'Exact-head fixture', baseHead, entries: [{ repo, ref, head, checks: ['Boot', 'Verify'] }],
+    title: 'Exact-head fixture', baseHead, entries: [{ repo, ref, head, checks: ['sexos-build', 'boot-image'] }],
   })
 
   const driver = join(root, 'driver.cjs')
   await writeFile(driver, `
 const assert = require('node:assert/strict')
 const { execFileSync } = require('node:child_process')
-const { readFileSync, writeFileSync, realpathSync } = require('node:fs')
+const { readFileSync, writeFileSync, realpathSync, mkdirSync } = require('node:fs')
+const { createHash } = require('node:crypto')
+const { join } = require('node:path')
 assert.equal(process.env.FAX_TOKEN, undefined)
 assert.equal(process.env.FAX_GITHUB_TOKEN, undefined)
 assert.equal(process.env.FAX_GITHUB_CHECKS_TOKEN, undefined)
@@ -84,6 +89,19 @@ assert.equal(realpathSync(process.cwd()), realpathSync(input.baseWorktree))
 assert.equal(input.baseHead, at(input.baseWorktree))
 for (const entry of input.entries) assert.equal(entry.head, at(entry.worktree))
 const stale = process.argv[2] === 'stale'
+if (process.argv[2] === 'publish-evidence') {
+  const out = join(${JSON.stringify(evidence)}, input.id)
+  const img = Buffer.from('a packaged image fixture')
+  mkdirSync(out)
+  writeFileSync(join(out, 'build.log'), 'fixture package build')
+  writeFileSync(join(out, 'sexos-boot.img'), img)
+  writeFileSync(join(out, 'receipt.json'), JSON.stringify({
+    id: input.id, digest: input.digest, baseHead: input.baseHead,
+    entries: input.entries.map(({repo, ref, head}) => ({repo, ref, head})),
+    checks: {'sexos-build': true, 'boot-image': true},
+    image: {name: 'sexos-boot.img', size: img.length, sha256: createHash('sha256').update(img).digest('hex')},
+  }))
+}
 writeFileSync(process.env.FAX_IMAGE_PROOF, JSON.stringify({
   digest: input.digest, baseHead: input.baseHead, results: input.entries.map(entry => ({
     repo: entry.repo, ref: entry.ref, head: stale ? input.baseHead : entry.head,
@@ -106,9 +124,16 @@ writeFileSync(process.env.FAX_IMAGE_PROOF, JSON.stringify({
   }
   const view = async id => (await operations('state')).images.runs.find(run => run.id === id)
   const correct = await enqueue()
-  await run('good')
-  assert.equal((await view(correct.id)).status, 'passed')
-  assert.equal((await view(correct.id)).results[0].head, head)
+  await run('publish-evidence', { config: { sexosOutputRoot: evidence } })
+  const completed = await view(correct.id)
+  assert.equal(completed.status, 'passed')
+  assert.equal(completed.results[0].head, head)
+  assert.deepEqual(Object.keys(completed.artifacts).sort(), ['bootImage', 'log', 'receipt'])
+  const original = await fetch(`${base}/artifacts/${completed.artifacts.bootImage}`, {
+    headers: { authorization: `Bearer ${admin}`, range: 'bytes=2-9' },
+  })
+  assert.equal(original.status, 206)
+  assert.equal(await original.text(), 'packaged')
 
   const checksConfig = join(root, 'checks.json')
   const transcript = join(root, 'github-calls.log')

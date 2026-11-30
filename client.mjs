@@ -9,9 +9,9 @@ export function faxClient(env = process.env) {
     throw new Error('Set FAX_TOKEN to the authorized agent or operator token.');
   }
   const base = endpoint.href.replace(/\/+$/, '');
-  async function request(path, { headers = {}, timeout = 30_000, ...options } = {}) {
+  async function request(path, { headers = {}, timeout = 30_000, signal, ...options } = {}) {
     const response = await fetch(base + path, {
-      ...options, redirect: 'error', signal: AbortSignal.timeout(timeout),
+      ...options, redirect: 'error', signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(timeout)]) : AbortSignal.timeout(timeout),
       headers: { ...headers, Authorization: `Bearer ${env.FAX_TOKEN}` },
     });
     if (!response.ok) {
@@ -22,9 +22,9 @@ export function faxClient(env = process.env) {
   }
   return {
     request,
-    async api(body) {
+    async api(body, { signal, timeout } = {}) {
       const response = await request('/api', {
-        method: 'POST',
+        method: 'POST', signal, timeout,
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(body),
       });

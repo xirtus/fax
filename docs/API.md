@@ -76,7 +76,7 @@ Use `action: "operations"` and `projectId` with these `op` values.
 | `image_enqueue` | `title`, exact `baseHead`, and `entries: [{repo, ref, head, checks}]` |
 | `image_claim` | Returns the next current run, claim, and frozen manifest digest |
 | `image_renew` | Run `id` and `claim` |
-| `image_finish` | Run `id`, `claim`, frozen `digest`, `results: [{repo, ref, head, checks: [{name, passed}], log?}]` |
+| `image_finish` | Run `id`, `claim`, frozen `digest`, `results: [{repo, ref, head, checks: [{name, passed}], log?}]`, and optional `artifacts: {receipt,log,bootImage?}` with verified file IDs |
 | `image_fail` | Run `id`, `claim`, frozen `digest`, interruption `note` |
 | `image_cancel` | Run `id` and optional `note` |
 

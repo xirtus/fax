@@ -61,6 +61,12 @@ const SCHEMA = `
     results TEXT,
     note TEXT
   );
+  CREATE TABLE IF NOT EXISTS fax_image_artifacts (
+    run_id TEXT NOT NULL REFERENCES fax_image_runs(id),
+    kind TEXT NOT NULL CHECK (kind IN ('receipt', 'log', 'bootImage')),
+    artifact_id TEXT NOT NULL,
+    PRIMARY KEY (run_id, kind)
+  );
   CREATE INDEX IF NOT EXISTS fax_image_queue ON fax_image_runs(project_id, status);
   CREATE UNIQUE INDEX IF NOT EXISTS fax_image_queued_manifest
     ON fax_image_runs(project_id, digest) WHERE status IN ('queued', 'running');
@@ -430,10 +436,13 @@ export class Operations {
     });
     const moved = tracked.some(entry => entry.moved);
     const results = row.results ? JSON.parse(row.results) : null;
+    const artifacts = Object.fromEntries(this.db.prepare(
+      'SELECT kind, artifact_id FROM fax_image_artifacts WHERE run_id = ?'
+    ).all(row.id).map(({ kind, artifact_id }) => [kind, artifact_id]));
     return {
       id: row.id, title: row.title, status: row.status, owner: row.owner, digest: row.digest,
       manifest, tracked, moved, currentProof: row.status === 'passed' && !moved,
-      results, note: row.note, expiresAt: row.expires_at, createdAt: row.created_at, updatedAt: row.updated_at,
+      results, artifacts, note: row.note, expiresAt: row.expires_at, createdAt: row.created_at, updatedAt: row.updated_at,
     };
   }
 
@@ -518,12 +527,27 @@ export class Operations {
     });
   }
 
-  finishImage(me, projectId, { id, claim, digest, results }) {
+  finishImage(me, projectId, { id, claim, digest, results, artifacts }) {
     const row = this.imageRequest(projectId, id);
     this.liveImage(me, row, claim);
     this.check(digest === row.digest, 409, 'Proof must match the frozen manifest digest.');
     const manifest = JSON.parse(row.manifest);
     const proof = this.imageResults(manifest, results);
+    if (artifacts != null) {
+      this.check(artifacts && typeof artifacts === 'object' && !Array.isArray(artifacts) && this.store.artifacts,
+        400, 'Provide build artifacts as verified file IDs.');
+      this.check(Object.hasOwn(artifacts, 'receipt') && Object.hasOwn(artifacts, 'log'),
+        400, 'The artifact set needs a build receipt and log.');
+      const insert = this.db.prepare('INSERT INTO fax_image_artifacts VALUES (?, ?, ?)');
+      for (const [kind, artifactId] of Object.entries(artifacts)) {
+        const names = { receipt: 'receipt.json', log: 'build.log', bootImage: 'sexos-boot.img' };
+        this.check(Object.hasOwn(names, kind), 400, 'Unsupported build artifact kind.');
+        const file = this.store.artifacts.status(me, artifactId);
+        this.check(file.complete && file.projectId === projectId && file.uploadedBy === me.username
+          && file.name === names[kind], 404, 'The build artifact is unavailable for this image.');
+        insert.run(id, kind, file.id);
+      }
+    }
     const status = proof.every(entry => entry.checks.every(check => check.passed)) ? 'passed' : 'failed';
     this.db.prepare(`
       UPDATE fax_image_runs SET status = ?, results = ?, claim_hash = NULL, expires_at = NULL, updated_at = ? WHERE id = ?

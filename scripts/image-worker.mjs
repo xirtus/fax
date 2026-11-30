@@ -9,6 +9,7 @@ import { setTimeout as sleep } from 'node:timers/promises'
 import { pathToFileURL } from 'node:url'
 import { parseArgs } from 'node:util'
 import { faxClient } from '../client.mjs'
+import { uploadFile } from '../upload-file.mjs'
 import { allowedBuildEnvironment, launchWorkerChild, stopWorkerChild, workerChildEnvironment } from './child-process.mjs'
 import { publishImageChecks } from './github-image-checks.mjs'
 
@@ -43,7 +44,7 @@ async function smallJson(path, label) {
 async function configFrom(path) {
   const raw = await smallJson(path, 'Image-worker configuration')
   const { projectId, baseRepository, baseRef = 'refs/heads/main', repositories, build,
-    timeoutMs = 30 * 60_000, checksConfig, inheritEnv } = raw ?? {}
+    timeoutMs = 30 * 60_000, checksConfig, inheritEnv, sexosOutputRoot } = raw ?? {}
   if (typeof projectId !== 'string' || !/^[a-zA-Z0-9_-]{8,80}$/.test(projectId) ||
       !repository(baseRepository) || !refName(baseRef) || !repositories ||
       typeof repositories !== 'object' || Array.isArray(repositories) || !Object.hasOwn(repositories, baseRepository)) {
@@ -80,7 +81,11 @@ async function configFrom(path) {
     reporting = await smallJson(checksConfig, 'GitHub Checks configuration')
     if (reporting?.projectId !== projectId) throw new Error('GitHub Checks configuration must cover this exact project')
   }
-  return { projectId, baseRepository, baseRef, remotes, build, timeoutMs, reporting,
+  if (sexosOutputRoot != null && (typeof sexosOutputRoot !== 'string' || !isAbsolute(sexosOutputRoot))) {
+    throw new Error('sexosOutputRoot needs the same absolute directory passed to the SexOS driver.')
+  }
+  const outputRoot = sexosOutputRoot == null ? null : await realpath(sexosOutputRoot)
+  return { projectId, baseRepository, baseRef, remotes, build, timeoutMs, reporting, outputRoot,
     inheritEnv: allowedBuildEnvironment(inheritEnv) }
 }
 
@@ -232,7 +237,33 @@ function validateProof(proof, run, manifest) {
   })
 }
 
-async function build(config, run, signal) {
+async function uploadBuildEvidence(client, config, run, manifest, results, signal) {
+  const folder = join(config.outputRoot, run.id)
+  if (await realpath(folder) !== folder) throw new Error('The image receipt directory is not a local run directory.')
+  const evidence = join(folder, 'receipt.json')
+  const receipt = await smallJson(evidence, 'SexOS build receipt')
+  const entries = manifest.entries.map(({ repo, ref, head }) => ({ repo, ref, head }))
+  if (receipt?.id !== run.id || receipt.digest !== run.digest || receipt.baseHead !== manifest.baseHead ||
+      JSON.stringify(receipt.entries) !== JSON.stringify(entries) || results.some(result =>
+        result.checks.some(check => receipt.checks?.[check.name] !== check.passed))) {
+    throw new Error('The SexOS receipt does not identify this exact manifest.')
+  }
+  const publish = (path, expected) => uploadFile(client, run.projectId, path, { signal, expected })
+  const artifacts = {
+    receipt: (await publish(evidence)).id,
+    log: (await publish(join(folder, 'build.log'))).id,
+  }
+  if (receipt.checks?.['boot-image'] === true) {
+    if (receipt.image?.name !== 'sexos-boot.img' || !Number.isSafeInteger(receipt.image.size)
+        || receipt.image.size <= 0 || !/^[0-9a-f]{64}$/.test(receipt.image.sha256 ?? '')) {
+      throw new Error('The SexOS boot image evidence lacks a verified digest.')
+    }
+    artifacts.bootImage = (await publish(join(folder, 'sexos-boot.img'), receipt.image)).id
+  }
+  return artifacts
+}
+
+async function build(client, config, run, signal) {
   const manifest = freezeManifest(run, config)
   const scratch = await realpath(await mkdtemp(join(tmpdir(), 'fax-image-')))
   try {
@@ -245,7 +276,9 @@ async function build(config, run, signal) {
       cwd: selected.baseWorktree, env: { ...workerChildEnvironment(config.inheritEnv), FAX_IMAGE_INPUT: input, FAX_IMAGE_PROOF: proof },
       signal, timeout: config.timeoutMs, error: 'The configured image builder did not complete successfully',
     })
-    return validateProof(await smallJson(proof, 'Image build proof'), run, manifest)
+    const results = validateProof(await smallJson(proof, 'Image build proof'), run, manifest)
+    const artifacts = config.outputRoot ? await uploadBuildEvidence(client, config, run, manifest, results, signal) : undefined
+    return { results, artifacts }
   } finally {
     await rm(scratch, { recursive: true, force: true, maxRetries: 3 })
   }
@@ -275,10 +308,10 @@ async function work(client, config, run, cancellation) {
     if (!inFlight) inFlight = renew().catch(() => lease.abort(new Error('Image claim could not be renewed')))
       .finally(() => { inFlight = undefined })
   }, renewMs)
-  let results
+  let proof
   let failure
   try {
-    results = await build(config, run, signal)
+    proof = await build(client, config, run, signal)
   } catch (error) {
     failure = error
   } finally {
@@ -292,7 +325,7 @@ async function work(client, config, run, cancellation) {
     console.error(note)
     return false
   }
-  const completed = await imageApi(client, config.projectId, 'image_finish', { ...data, digest: run.digest, results })
+  const completed = await imageApi(client, config.projectId, 'image_finish', { ...data, digest: run.digest, ...proof })
   console.info(`Image ${run.id}: ${completed.status}`)
   if (config.reporting && !completed.moved) {
     try {

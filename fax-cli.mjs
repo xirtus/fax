@@ -1,12 +1,10 @@
-import { createHash } from 'node:crypto';
-import { createReadStream, createWriteStream } from 'node:fs';
-import { stat, unlink } from 'node:fs/promises';
-import { basename } from 'node:path';
+import { createWriteStream } from 'node:fs';
+import { unlink } from 'node:fs/promises';
 import { createInterface } from 'node:readline';
 import { pipeline } from 'node:stream/promises';
 import { faxClient } from './client.mjs';
+import { uploadFile } from './upload-file.mjs';
 
-const chunkBytes = 8 * 1024 * 1024;
 const usage = `Project Fax CLI
   fax-cli.mjs api                         JSON action from stdin
   fax-cli.mjs upload PROJECT FILE [ID]    Upload or resume a file artifact
@@ -28,33 +26,6 @@ async function readStdin() {
     chunks.push(chunk);
   }
   return Buffer.concat(chunks).toString('utf8');
-}
-
-async function upload(client, projectId, file, id) {
-  requireId(projectId, 'project');
-  if (!file) throw new Error('Provide a local file to upload.');
-  const local = await stat(file);
-  if (!local.isFile()) throw new Error('Choose a regular file.');
-  const hash = createHash('sha256');
-  for await (const chunk of createReadStream(file)) hash.update(chunk);
-  const sha256 = hash.digest('hex');
-  let item = id
-    ? await client.api({ action: 'artifact_status', id: requireId(id, 'artifact') })
-    : await client.api({ action: 'artifact_begin', projectId, name: basename(file), size: local.size, sha256 });
-  if (item.projectId !== projectId || item.size !== local.size || item.sha256 !== sha256) {
-    throw new Error('The file does not match the existing upload.');
-  }
-  console.error(`Artifact ID for resume: ${item.id}`);
-  while (item.offset < item.size) {
-    const length = Math.min(chunkBytes, item.size - item.offset);
-    const response = await client.request(`/artifacts/${item.id}`, {
-      method: 'PUT', duplex: 'half',
-      headers: { 'Content-Type': 'application/octet-stream', 'Content-Length': String(length), 'Upload-Offset': String(item.offset) },
-      body: createReadStream(file, { start: item.offset, end: item.offset + length - 1 }),
-    });
-    item = await response.json();
-  }
-  return item.complete ? item : client.api({ action: 'artifact_complete', id: item.id });
 }
 
 async function download(client, id, file) {
@@ -133,7 +104,13 @@ async function main() {
   let result;
   switch (command) {
     case 'api': result = await client.api(JSON.parse(await readStdin())); break;
-    case 'upload': result = await upload(client, ...args); break;
+    case 'upload': {
+      const [projectId, file, id] = args;
+      requireId(projectId, 'project');
+      if (id) requireId(id, 'artifact');
+      result = await uploadFile(client, projectId, file, { id, started: item => console.error(`Artifact ID for resume: ${item.id}`) });
+      break;
+    }
     case 'download': result = await download(client, ...args); break;
     case 'ingest-log': result = await ingestLog(client, ...args); break;
     default: throw new Error('Unknown command. Run with --help.');
