@@ -43,7 +43,7 @@ async function smallJson(path, label) {
 
 async function configFrom(path) {
   const raw = await smallJson(path, 'Image-worker configuration')
-  const { projectId, baseRepository, baseRef = 'refs/heads/main', repositories, build,
+  const { projectId, baseRepository, baseRef = 'refs/heads/main', trackedBaseRefs = [baseRef], repositories, build,
     checksConfig, inheritEnv, sexosOutputRoot, timeoutMs = (sexosOutputRoot == null ? 30 : 180) * 60_000 } = raw ?? {}
   if (typeof projectId !== 'string' || !/^[a-zA-Z0-9_-]{8,80}$/.test(projectId) ||
       !repository(baseRepository) || !refName(baseRef) || !repositories ||
@@ -73,6 +73,10 @@ async function configFrom(path) {
     remotes.set(name, { remote: network ? remote : await realpath(remote), refs: new Set(refs), network })
   }
   if (!remotes.get(baseRepository).refs.has(baseRef)) throw new Error('Allowlist the configured base ref')
+  if (!Array.isArray(trackedBaseRefs) || trackedBaseRefs.length < 1 || trackedBaseRefs.length > 40 ||
+      trackedBaseRefs.some(ref => typeof ref !== 'string' || !ref.startsWith('refs/heads/') || !remotes.get(baseRepository).refs.has(ref))) {
+    throw new Error('Configure trackedBaseRefs with allowlisted branches from the base repository')
+  }
   let reporting = null
   if (checksConfig != null) {
     if (typeof checksConfig !== 'string' || !isAbsolute(checksConfig)) {
@@ -85,7 +89,7 @@ async function configFrom(path) {
     throw new Error('sexosOutputRoot needs the same absolute directory passed to the SexOS driver.')
   }
   const outputRoot = sexosOutputRoot == null ? null : await realpath(sexosOutputRoot)
-  return { projectId, baseRepository, baseRef, remotes, build, timeoutMs, reporting, outputRoot,
+  return { projectId, baseRepository, baseRef, trackedBaseRefs: new Set(trackedBaseRefs), remotes, build, timeoutMs, reporting, outputRoot,
     inheritEnv: allowedBuildEnvironment(inheritEnv) }
 }
 
@@ -110,8 +114,8 @@ function freezeManifest({ manifest, digest }, config) {
   const pinned = { baseHead: manifest.baseHead, entries }
   if (Object.hasOwn(manifest, 'baseSource')) {
     const { repo, ref } = manifest.baseSource ?? {}
-    if (repo !== config.baseRepository || ref !== config.baseRef) {
-      throw new Error('The tracked image base does not match the worker’s configured base branch')
+    if (repo !== config.baseRepository || !config.trackedBaseRefs.has(ref)) {
+      throw new Error('The tracked image base is not an approved branch for this worker')
     }
     pinned.baseSource = { repo, ref }
   }
@@ -201,7 +205,7 @@ async function prepareTrees(config, manifest, scratch, signal) {
     return path
   }
 
-  const base = await fetchRef(config.baseRepository, config.baseRef, manifest.baseHead)
+  const base = await fetchRef(config.baseRepository, manifest.baseSource?.ref ?? config.baseRef, manifest.baseHead)
   if (base.observed !== manifest.baseHead) {
     if (manifest.baseSource) throw new Error('The tracked base moved after the image manifest was frozen')
     await git(base.mirror, ['merge-base', '--is-ancestor', manifest.baseHead, base.observed],

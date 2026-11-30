@@ -190,4 +190,23 @@ globalThis.fetch = async (input, options) => {
   assert.equal(invalidated.status, 'interrupted')
   assert.equal(invalidated.results, null)
   assert.match(invalidated.note, /fetched ref moved/)
+
+  await git(['update-ref', ref, head], mirror)
+  const alternate = { repo, ref: 'refs/heads/test/x17' }
+  await git(['update-ref', alternate.ref, head], mirror)
+  await operations('image_head', { ...alternate, head })
+  const alternateManifest = () => operations('image_enqueue', {
+    title: 'Tracked test branch', baseHead: head, baseSource: alternate,
+    entries: [{ repo, ref, head, checks: ['boot-image'] }],
+  })
+  const repositories = { [repo]: { remote: mirror, refs: ['refs/heads/main', ref, alternate.ref] } }
+  const rejected = await alternateManifest()
+  await assert.rejects(run('unexpected', { config: { repositories } }), { code: 1 })
+  assert.match((await view(rejected.id)).note, /not an approved branch/)
+  const approved = await alternateManifest()
+  await run('good', { config: { repositories, trackedBaseRefs: ['refs/heads/main', alternate.ref] } })
+  const alternateResult = await view(approved.id)
+  assert.equal(alternateResult.status, 'passed')
+  assert.equal(alternateResult.manifest.baseHead, head)
+  assert.deepEqual(alternateResult.manifest.baseSource, alternate)
 })

@@ -115,6 +115,8 @@ The private image worker config lists its project, base repository, allowed mirr
 
 Select an observed base branch when queuing an image to track its head alongside the candidate commits. A base change makes earlier proof historical and an unstarted run ineligible. A running worker can still report results for the original commits. Enter a base SHA manually to test against a fixed historical base.
 
+Set `trackedBaseRefs` to allow multiple tracked base branches on a worker. Each branch must also appear in the base repository’s `refs` list. With no `trackedBaseRefs` field, the worker accepts only its `baseRef` for tracked manifests. Manually pinned bases still use `baseRef` to verify commit ancestry.
+
 ```json
 {
   "projectId": "your-project-id",
