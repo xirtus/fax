@@ -38,6 +38,10 @@ const SCHEMA = `
   CREATE UNIQUE INDEX IF NOT EXISTS fax_x17_exclusive
     ON fax_x17_requests((1)) WHERE status IN ('active', 'reconcile');
   CREATE INDEX IF NOT EXISTS fax_x17_status ON fax_x17_requests(status);
+  CREATE TABLE IF NOT EXISTS fax_x17_sessions (
+    lease_id TEXT PRIMARY KEY REFERENCES fax_x17_requests(id),
+    session TEXT NOT NULL
+  );
   CREATE TABLE IF NOT EXISTS fax_image_heads (
     project_id TEXT NOT NULL REFERENCES projects(id),
     repo TEXT NOT NULL,
@@ -136,6 +140,7 @@ export class Operations {
       x17_request: this.requestX17,
       x17_claim: this.claimX17,
       x17_renew: this.renewX17,
+      x17_bind: this.bindX17Session,
       x17_release: this.releaseX17,
       x17_boot: this.recordX17Boot,
       x17_log: this.linkX17Log,
@@ -308,7 +313,24 @@ export class Operations {
     const now = this.now();
     const expiresAt = Math.min(now + X17_TTL, row.deadline_at);
     this.db.prepare('UPDATE fax_x17_requests SET expires_at = ?, updated_at = ? WHERE id = ?').run(expiresAt, now, row.id);
-    return { status: 'active', buildId: row.build_id, expiresAt, remainingMs: expiresAt - now, deadlineAt: row.deadline_at };
+    const imageRun = this.db.prepare('SELECT 1 FROM fax_image_runs WHERE id = ? AND project_id = ?').get(row.build_id, projectId);
+    return { status: 'active', buildId: row.build_id, imageRun: Boolean(imageRun),
+      bridgeSession: this.x17Session(row.id), expiresAt, remainingMs: expiresAt - now, deadlineAt: row.deadline_at };
+  }
+
+  x17Session(id) {
+    return this.db.prepare('SELECT session FROM fax_x17_sessions WHERE lease_id = ?').get(id)?.session ?? null;
+  }
+
+  bindX17Session(me, projectId, { id, claim, session }) {
+    const row = this.x17Request(projectId, id);
+    this.liveX17(me, row, claim);
+    this.check(typeof session === 'string' && /^[A-Za-z0-9_-]{16,128}$/.test(session), 400,
+      'Provide the guarded Tether session ID.');
+    const prior = this.x17Session(row.id);
+    this.check(!prior || prior === session, 409, 'The guarded Tether session changed during this window.');
+    if (!prior) this.db.prepare('INSERT INTO fax_x17_sessions VALUES (?, ?)').run(row.id, session);
+    return { session, existing: Boolean(prior) };
   }
 
   recordX17Boot(me, projectId, { id, claim, runId, sha256, bytes }) {

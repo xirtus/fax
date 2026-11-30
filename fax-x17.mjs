@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import { createHash } from 'node:crypto';
+import { once } from 'node:events';
 import { constants, createReadStream } from 'node:fs';
 import { copyFile, lstat, mkdtemp, open, readFile, realpath, rm, stat, unlink } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -12,6 +13,7 @@ import { launchWorkerChild, stopWorkerChild } from './scripts/child-process.mjs'
 const usage = `Project Fax x17 adapter
   fax-x17.mjs claim PROJECT
   fax-x17.mjs PROJECT LEASE status | sysinfo | screenshot
+  fax-x17.mjs PROJECT LEASE hold
   fax-x17.mjs PROJECT LEASE ota_run RUN RELEASE_DIR
   fax-x17.mjs PROJECT LEASE boot_run RUN
   fax-x17.mjs PROJECT LEASE ota_push RELEASE_DIR
@@ -44,6 +46,9 @@ async function commandSpec(command, args) {
     case 'sysinfo':
     case 'screenshot':
       if (!args.length) return { method: command, params: {}, timeout: 35_000, tier: 0 };
+      break;
+    case 'hold':
+      if (!args.length) return { tier: 0 };
       break;
     case 'boot_run':
       if (args.length === 1) return { method: 'sysinfo', runId: requireId(args[0], 'image run'),
@@ -134,7 +139,11 @@ async function bridgeConfig(env) {
   const bin = await localPath(env.FAX_TETHER_BIN, 'FAX_TETHER_BIN');
   if (!(await stat(bin)).isFile()) throw new Error('FAX_TETHER_BIN must name the trusted local bridge executable.');
   const childEnv = Object.fromEntries(Object.entries(env).filter(([name]) => childEnvNames.includes(name.toUpperCase())));
-  return { bin, port, childEnv };
+  const leaseKey = env.FAX_TETHER_LEASE_KEY;
+  if (leaseKey && !/^[A-Za-z0-9_-]{43}$/.test(leaseKey)) {
+    throw new Error('FAX_TETHER_LEASE_KEY must be a 43-character base64url key.');
+  }
+  return { bin, port, childEnv, leaseKey };
 }
 
 class BridgeError extends Error {
@@ -144,11 +153,12 @@ class BridgeError extends Error {
   }
 }
 
-async function tetherCall(bridge, caller, method, params, timeout, parentSignal) {
+async function tetherCall(bridge, caller, method, params, timeout, parentSignal, authenticated = false) {
   const signal = AbortSignal.any([parentSignal, AbortSignal.timeout(timeout)]);
   signal.throwIfAborted();
   const args = ['call', method, JSON.stringify(params), '--control-port', String(bridge.port), '--caller', caller];
-  const child = launchWorkerChild(bridge.bin, args, { env: bridge.childEnv });
+  const env = authenticated ? { ...bridge.childEnv, TETHER_FAX_LEASE_KEY: bridge.leaseKey } : bridge.childEnv;
+  const child = launchWorkerChild(bridge.bin, args, { env });
   const chunks = [];
   let length = 0;
   let stopped;
@@ -184,7 +194,9 @@ async function tetherCall(bridge, caller, method, params, timeout, parentSignal)
     }
     if (reply?.ok === false) {
       const error = typeof reply.error?.code === 'string' && /^[a-z0-9_]{1,40}$/.test(reply.error.code) ? reply.error.code : 'rpc_error';
-      throw new BridgeError(`Tether refused the operation (${error}).`, !['capability_denied', 'bad_args'].includes(error));
+      const rejected = ['capability_denied', 'bad_args', 'fax_auth_required', 'fax_guard_disabled',
+        'fax_reservation_busy', 'fax_reservation_required'];
+      throw new BridgeError(`Tether refused the operation (${error}).`, !rejected.includes(error));
     }
     if (reply?.ok !== true || !Object.hasOwn(reply, 'result')) throw new BridgeError('Tether returned an invalid reply.', true);
     return reply.result;
@@ -214,6 +226,12 @@ async function confirmedStatus(bridge, caller, signal, tier, allowOwnLease = fal
   return status;
 }
 
+function assertReservation(status, caller, session) {
+  if (status.fax_guarded !== true || status.fax_session !== session || status.fax_reservation !== caller) {
+    throw new BridgeError('Tether lost the active Fax reservation.', true);
+  }
+}
+
 function verifyMutation(command, reply) {
   if (command === 'restart' && (reply?.code !== 0 || reply.still_running === true)) {
     throw new BridgeError('Tether did not confirm that restart finished.', true);
@@ -238,13 +256,13 @@ export function claimX17(client, projectId) {
   return operation(client, 'x17_claim', { projectId: requireId(projectId, 'project') });
 }
 
-async function acquireLocalLock(id) {
-  const lock = join(tmpdir(), `project-fax-x17-${id}.lock`);
+async function acquireLocalLock(name) {
+  const lock = join(tmpdir(), `project-fax-x17-${name}.lock`);
   let handle;
   try {
     handle = await open(lock, 'wx', 0o600);
   } catch (error) {
-    if (error.code === 'EEXIST') throw new Error('Another local adapter call already holds this Fax lease.');
+    if (error.code === 'EEXIST') throw new Error('Another local adapter call already holds this Fax lease.', { cause:error });
     throw error;
   }
   return async () => {
@@ -260,32 +278,46 @@ export async function runX17(client, { projectId, id, command, args = [], env = 
   if (!/^[A-Za-z0-9_-]{43}$/.test(claim ?? '')) throw new Error('Set FAX_X17_CLAIM to the active lease claim.');
   const spec = await commandSpec(command, args);
   const bridge = await bridgeConfig(env);
-  const unlock = await acquireLocalLock(id);
+  const holding = command === 'hold';
+  const unlock = await acquireLocalLock(holding ? id + '-hold' : id);
   const caller = `fax-${id.replaceAll('-', '').slice(0, 20)}`;
   const fields = { projectId, id, claim };
   const controller = new AbortController();
   const scoped = AbortSignal.any([signal, controller.signal]);
   let timer;
   let expiry;
+  let renewBy;
   let inFlight;
   let current = false;
   let attemptedMutation = false;
   let reconcileAttempted = false;
   let releaseScratch;
+  let unlockHolder;
+  let armed = false;
+  let guardSession;
+
+  async function reserve(remaining) {
+    const ttl = Math.min(45_000, Math.floor(remaining));
+    if (ttl < 1000) throw new BridgeError('The x17 window is too close to expiring.');
+    const proof = await tetherCall(bridge, caller, 'fax_reserve', { ttl_ms: ttl, session: guardSession }, 8_000, scoped, true);
+    if (proof?.caller !== caller) throw new BridgeError('Tether did not confirm the Fax reservation.', true);
+  }
 
   function renew() {
     if (inFlight) return inFlight;
     const sentAt = performance.now();
-    inFlight = operation(client, 'x17_renew', fields, 8_000).then(lease => {
+    inFlight = operation(client, 'x17_renew', fields, 8_000).then(async lease => {
       const remaining = Number.isFinite(lease.remainingMs)
         ? lease.remainingMs - (performance.now() - sentAt)
         : Math.min(lease.expiresAt, lease.deadlineAt) - Date.now();
       if (lease.status !== 'active' || !Number.isFinite(remaining) || remaining <= 0) {
         throw new Error('Fax did not confirm an unexpired x17 window.');
       }
+      renewBy = performance.now() + remaining;
       clearTimeout(expiry);
       expiry = setTimeout(() => controller.abort(new Error('The Fax x17 window reached its deadline.')), remaining);
       current = true;
+      if (armed) await reserve(remaining);
       return lease;
     }).catch(error => {
       controller.abort(error);
@@ -301,7 +333,10 @@ export async function runX17(client, { projectId, id, command, args = [], env = 
     try {
       await operation(client, 'x17_interrupt', { ...fields, note }, 8_000);
     } catch {
-      throw new Error('Fax could not record the interruption. Check the queue and reconcile x17 before any further device work.');
+      const state = await operation(client, 'state', { projectId }, 8_000).catch(() => null);
+      if (!state?.x17?.requests?.some(request => request.id === id && request.status === 'reconcile')) {
+        throw new Error('Fax could not record the interruption. Check the queue and reconcile x17 before any further device work.');
+      }
     }
   }
 
@@ -315,7 +350,8 @@ export async function runX17(client, { projectId, id, command, args = [], env = 
       if (checking || monitorSignal.aborted) return;
       checking = true;
       try {
-        await confirmedStatus(bridge, caller, monitorSignal, spec.tier, true);
+        const status = await confirmedStatus(bridge, caller, monitorSignal, spec.tier, true);
+        assertReservation(status, caller, guardSession);
       } catch (error) {
         if (!monitorSignal.aborted) controller.abort(error);
       } finally {
@@ -323,7 +359,7 @@ export async function runX17(client, { projectId, id, command, args = [], env = 
       }
     }, renewalMs);
     try {
-      return await tetherCall(bridge, caller, spec.method, spec.params, spec.timeout, scoped);
+      return await tetherCall(bridge, caller, spec.method, spec.params, spec.timeout, scoped, true);
     } finally {
       clearInterval(statusTimer);
       monitor.abort();
@@ -332,14 +368,46 @@ export async function runX17(client, { projectId, id, command, args = [], env = 
 
   try {
     scoped.throwIfAborted();
+    if (command === 'release') {
+      try { unlockHolder = await acquireLocalLock(id + '-hold'); }
+      catch (error) {
+        if (error.cause?.code === 'EEXIST') throw new Error('Stop the x17 hold command before releasing its window.');
+        throw error;
+      }
+    }
     await renew();
     scoped.throwIfAborted();
-    timer = setInterval(() => { renew().catch(() => {}); }, renewalMs);
-    const status = await confirmedStatus(bridge, caller, scoped, spec.tier);
+    let checkingHold = false;
+    timer = setInterval(async () => {
+      if (checkingHold) return;
+      checkingHold = true;
+      try {
+        await renew();
+        if (holding && armed) {
+          assertReservation(await confirmedStatus(bridge, caller, scoped, spec.tier, true), caller, guardSession);
+        }
+      } catch (error) {
+        controller.abort(error);
+      } finally {
+        checkingHold = false;
+      }
+    }, renewalMs);
+    const status = await confirmedStatus(bridge, caller, scoped, spec.tier, holding);
     scoped.throwIfAborted();
     if (command === 'status') return status;
+    if ((spec.mutation || holding || command === 'release') && status.fax_reservation && status.fax_reservation !== caller) {
+      throw new BridgeError('Tether holds a different Fax reservation.');
+    }
+    const guard = spec.mutation || holding || (command === 'release' && status.fax_guarded === true);
+    if (guard && (status.fax_guarded !== true || !bridge.leaseKey)) {
+      throw new BridgeError('Device changes require a guarded Tether bridge and FAX_TETHER_LEASE_KEY.');
+    }
     const lease = await renew();
     scoped.throwIfAborted();
+    if (lease.bridgeSession && status.fax_session !== lease.bridgeSession) {
+      throw new BridgeError('The guarded Tether session changed during this window.', true);
+    }
+    if (command === 'ota_push' && lease.imageRun) throw new Error('Use ota_run for this window’s exact image run.');
     if (spec.runId) {
       if (lease.buildId !== spec.runId) throw new Error('The x17 lease was issued for a different image run.');
       if (command === 'ota_run') {
@@ -350,8 +418,33 @@ export async function runX17(client, { projectId, id, command, args = [], env = 
         scoped.throwIfAborted();
       }
     }
+    if (guard) {
+      guardSession = status.fax_session;
+      if (typeof guardSession !== 'string' || !/^[A-Za-z0-9_-]{16,128}$/.test(guardSession)) {
+        throw new BridgeError('Tether did not identify the guarded session.', true);
+      }
+      await inFlight;
+      const latest = await renew();
+      if (latest.bridgeSession && latest.bridgeSession !== guardSession) {
+        throw new BridgeError('The guarded Tether session changed during this window.', true);
+      }
+      await reserve(renewBy - performance.now());
+      const proof = await operation(client, 'x17_bind', { ...fields, session: guardSession }, 8_000);
+      if (proof?.session !== guardSession) throw new BridgeError('Fax did not confirm the guarded session binding.', true);
+      armed = true;
+      scoped.throwIfAborted();
+    }
+    if (holding) {
+      await once(scoped, 'abort');
+      scoped.throwIfAborted();
+    }
     if (command === 'release') {
       clearInterval(timer);
+      await inFlight;
+      if (armed) {
+        const proof = await tetherCall(bridge, caller, 'fax_release', {}, 8_000, scoped, true);
+        if (proof?.released !== true) throw new BridgeError('Tether did not release the Fax reservation.', true);
+      }
       return await operation(client, 'x17_release', { ...fields, note: spec.note });
     }
     if (command === 'boot_run') {
@@ -378,11 +471,12 @@ export async function runX17(client, { projectId, id, command, args = [], env = 
         await interrupt('Restart was sent through the Fax adapter. Verify the reconnected device and Tether state before a handoff.');
         return { result: reply, reconciliationRequired: true };
       }
-      await confirmedStatus(bridge, caller, scoped, 0);
+      assertReservation(await confirmedStatus(bridge, caller, scoped, 0), caller, guardSession);
     }
     scoped.throwIfAborted();
     return reply;
   } catch (error) {
+    if (holding && signal.aborted && scoped.reason === signal.reason) return { status: 'hold_stopped' };
     if (current && !reconcileAttempted && (attemptedMutation || error.uncertain || scoped.aborted)) {
       await interrupt(`Fax adapter stopped during ${command}; verify Tether and the device before releasing the queue.`);
       const reason = scoped.reason instanceof Error ? scoped.reason : error;
@@ -393,8 +487,12 @@ export async function runX17(client, { projectId, id, command, args = [], env = 
     clearInterval(timer);
     await inFlight?.catch(() => {});
     clearTimeout(expiry);
-    try { if (releaseScratch) await rm(releaseScratch, { recursive: true, force: true }); }
-    finally { await unlock(); }
+    try {
+      if (releaseScratch) await rm(releaseScratch, { recursive: true, force: true });
+    } finally {
+      try { await unlockHolder?.(); }
+      finally { await unlock(); }
+    }
   }
 }
 

@@ -11,19 +11,38 @@ import { createFaxServer } from '../server.mjs';
 import { Store, token } from '../store.mjs';
 import { uploadFile } from '../upload-file.mjs';
 
-const fakeBridge = `import { appendFileSync, readFileSync } from 'node:fs';
+const testKey = 'x'.repeat(43);
+
+const fakeBridge = `import { appendFileSync, readFileSync, writeFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 const path = name => fileURLToPath(new URL(name, import.meta.url));
 const callsFile = path('calls.jsonl');
+const reservationFile = path('reservation.txt');
 const [command, method, params, ...options] = process.argv.slice(2);
+const caller = options.at(-1);
+const keyed = process.env.TETHER_FAX_LEASE_KEY === 'x'.repeat(43);
+const reservation = readFileSync(reservationFile, 'utf8');
 const prior = readFileSync(callsFile, 'utf8').trim().split('\\n').filter(Boolean).map(line => JSON.parse(line));
-appendFileSync(callsFile, JSON.stringify({command, method, params:JSON.parse(params), options, leaked:Object.keys(process.env).some(key => key.startsWith('FAX_'))}) + '\\n');
+appendFileSync(callsFile, JSON.stringify({command, method, params:JSON.parse(params), options, keyed, leaked:Object.keys(process.env).some(key => key.startsWith('FAX_'))}) + '\\n');
 const state = JSON.parse(readFileSync(path('fixture.json'), 'utf8'));
 const statusCount = prior.filter(call => call.method === 'status').length;
 const reply = result => console.log(JSON.stringify({id:1,ok:true,result}));
+const reject = code => console.log(JSON.stringify({id:1,ok:false,error:{code}}));
 if (method === 'status') {
   const status = state.statuses?.[statusCount] ?? state.status ?? {};
-  reply({connected:true,kill_switch:false,active_lease:'',capability:'Full Control',...status});
+  reply({connected:true,kill_switch:false,active_lease:'',capability:'Full Control',
+    fax_guarded:true,fax_reservation:reservation,fax_session:'fixture-session-1',...status});
+} else if (method === 'fax_reserve') {
+  if (!keyed || state.rejectReserve) reject('fax_auth_required');
+  else if (reservation && reservation !== caller) reject('fax_reservation_busy');
+  else {
+    writeFileSync(reservationFile, caller);
+    reply({caller});
+  }
+} else if (method === 'fax_release') {
+  if (!keyed || reservation !== caller) process.exit(1);
+  writeFileSync(reservationFile, '');
+  reply({released:true});
 } else {
   if (state.delay) await new Promise(done => setTimeout(done, state.delay));
   if (state.fail === method) process.exit(1);
@@ -37,10 +56,13 @@ async function setup(t, { bridge = {}, second = false, now = Date.now } = {}) {
   const store = new Store(':memory:', adminToken, { now, artifactPath:join(dir, 'artifacts') });
   const server = createFaxServer(store);
   t.after(async () => {
-    await new Promise((done, reject) => server.close(error => error ? reject(error) : done()));
+    await new Promise((done, reject) => {
+      server.close(error => error ? reject(error) : done());
+      server.closeAllConnections();
+    });
     store.artifacts.close();
     store.db.close();
-    await rm(dir, { recursive:true, force:true });
+    await rm(dir, { recursive:true, force:true, maxRetries:5 });
   });
   await new Promise((done, reject) => {
     server.once('error', reject);
@@ -69,8 +91,9 @@ async function setup(t, { bridge = {}, second = false, now = Date.now } = {}) {
   const fixturePath = join(dir, 'fixture.json');
   await writeFile(bridgePath, fakeBridge);
   await writeFile(callsPath, '');
+  await writeFile(join(dir, 'reservation.txt'), '');
   await writeFile(fixturePath, JSON.stringify(bridge));
-  const env = { ...process.env, ...clientEnv, FAX_TETHER_BIN:bridgePath, FAX_X17_CLAIM:lease.claim };
+  const env = { ...process.env, ...clientEnv, FAX_TETHER_BIN:bridgePath, FAX_X17_CLAIM:lease.claim, FAX_TETHER_LEASE_KEY:testKey };
   return {
     dir, operator, next, projectId, id,
     calls: async () => (await readFile(callsPath, 'utf8')).split('\n').filter(Boolean).map(line => JSON.parse(line)),
@@ -86,7 +109,7 @@ async function setup(t, { bridge = {}, second = false, now = Date.now } = {}) {
 }
 
 test('requires the active Fax claim, refuses arbitrary operations and releases after a healthy Tether check', async t => {
-  const fax = await setup(t);
+  const fax = await setup(t, { bridge:{ status:{ fax_guarded:false } } });
   await assert.rejects(fax.run('exec', ['format']), /allowed x17 operation/);
   await assert.rejects(fax.run('restart', ['restart; format']), /exact arguments/);
   await assert.rejects(fax.run('sysinfo', [], { env: {
@@ -105,6 +128,7 @@ test('requires the active Fax claim, refuses arbitrary operations and releases a
     assert.deepEqual(call.options.slice(0, 3), ['--control-port', '7179', '--caller']);
     assert.match(call.options[3], /^fax-[0-9a-f]{20}$/);
     assert.equal(call.leaked, false);
+    assert.equal(call.keyed, false);
   }
 });
 
@@ -126,7 +150,10 @@ test('a requested restart freezes the queue until operator reconciliation', asyn
   });
   assert.equal((await fax.state()).status, 'reconcile');
   assert.deepEqual(await claimX17(fax.next, fax.projectId), { lease:null });
-  const [, restart] = await fax.calls();
+  const [, reserve, restart] = await fax.calls();
+  assert.equal(reserve.method, 'fax_reserve');
+  assert.equal(reserve.keyed, true);
+  assert.equal(restart.keyed, true);
   assert.equal(restart.method, 'console');
   assert.deepEqual(restart.params, { line:'restart', timeout_ms:30_000 });
   await fax.op('x17_reconcile', { id:fax.id, note:'Fixture device returned and Tether is clear.' });
@@ -141,9 +168,9 @@ test('signed OTA uses fixed release inputs and interruption blocks unsafe handof
     writeFile(join(fax.dir, name), 'synthetic release fixture')));
   await assert.rejects(fax.run('ota_push', [fax.dir]), /verified OTA result.*reconciliation/);
   const calls = await fax.calls();
-  assert.deepEqual(calls.map(call => call.method), ['status','ota_push']);
-  assert.equal(calls[1].params.apply, true);
-  assert.match(calls[1].params.dir, /fax-x17-adapter-/);
+  assert.deepEqual(calls.map(call => call.method), ['status','fax_reserve','ota_push']);
+  assert.equal(calls[2].params.apply, true);
+  assert.match(calls[2].params.dir, /fax-x17-adapter-/);
   assert.equal((await fax.state()).status, 'reconcile');
 });
 
@@ -155,9 +182,9 @@ test('a post-mutation disconnect records reconciliation while keeping the allowe
   await writeFile(elf, Buffer.from([0x7f,0x45,0x4c,0x46]));
   await assert.rejects(fax.run('hotswap', ['sexdisplay', elf]), /disconnected.*reconciliation/);
   const calls = await fax.calls();
-  assert.deepEqual(calls.map(call => call.method), ['status','hotswap','status']);
-  assert.equal(calls[1].params.server, 'sexdisplay');
-  assert.match(calls[1].params.local_path, /fixture\.elf$/);
+  assert.deepEqual(calls.map(call => call.method), ['status','fax_reserve','hotswap','status']);
+  assert.equal(calls[2].params.server, 'sexdisplay');
+  assert.match(calls[2].params.local_path, /fixture\.elf$/);
   assert.equal((await fax.state()).status, 'reconcile');
 });
 
@@ -192,6 +219,63 @@ test('monitors Tether during a long mutation and freezes on disconnect before th
   await assert.rejects(fax.run('hotswap', ['sexdisplay', elf], { renewalMs:80 }), /disconnected.*reconciliation/);
   assert.ok(performance.now() - began < 2_800, 'monitor interrupted the in-flight bridge call');
   assert.equal((await fax.state()).status, 'reconcile');
+});
+
+test('requires guarded Tether mutations and releases a matching reservation before ending the Fax window', async t => {
+  const fax = await setup(t, { bridge:{ status:{ fax_guarded:false }, result:{ server:'sexdisplay', pd:1, bytes:4 } } });
+  const elf = join(fax.dir, 'fixture.elf');
+  await writeFile(elf, Buffer.from([0x7f,0x45,0x4c,0x46]));
+  await assert.rejects(fax.run('hotswap', ['sexdisplay', elf]), /require a guarded Tether bridge/);
+  assert.deepEqual((await fax.calls()).map(call => call.method), ['status']);
+  await fax.setBridge({ rejectReserve:true });
+  await assert.rejects(fax.run('hotswap', ['sexdisplay', elf]), /fax_auth_required/);
+  assert.equal((await fax.state()).status, 'active');
+  assert.equal((await fax.calls()).some(call => call.method === 'hotswap'), false);
+  await fax.setBridge({ result:{ server:'sexdisplay', pd:1, bytes:4 } });
+  await fax.run('hotswap', ['sexdisplay', elf]);
+  const status = await fax.run('status');
+  assert.match(status.fax_reservation, /^fax-[0-9a-f]{20}$/);
+  await fax.run('release');
+  const calls = await fax.calls();
+  assert.equal(calls.at(-1).method, 'fax_release');
+  assert.equal(calls.at(-1).keyed, true);
+  assert.ok(calls.filter(call => call.method === 'status').every(call => !call.keyed));
+  assert.equal((await fax.state()).status, 'released');
+});
+
+test('hold renews the reservation between device calls and stops without a reconciliation', async t => {
+  const fax = await setup(t, { bridge:{ result:{ server:'sexdisplay', pd:1, bytes:4 } } });
+  const elf = join(fax.dir, 'fixture.elf');
+  await writeFile(elf, Buffer.from([0x7f,0x45,0x4c,0x46]));
+  const stop = new AbortController();
+  const holding = fax.run('hold', [], { signal:stop.signal, renewalMs:80 });
+  t.after(async () => { stop.abort(); await holding.catch(() => {}); });
+  try {
+    for (let attempt = 0; attempt < 200; attempt++) {
+      if ((await fax.calls()).filter(call => call.method === 'fax_reserve').length >= 2) break;
+      await pause(10);
+    }
+    assert.ok((await fax.calls()).filter(call => call.method === 'fax_reserve').length >= 2);
+    await assert.rejects(fax.run('release'), /Stop the x17 hold command/);
+    assert.equal((await fax.run('hotswap', ['sexdisplay', elf])).bytes, 4);
+  } finally {
+    stop.abort();
+  }
+  assert.deepEqual(await holding, { status:'hold_stopped' });
+  assert.equal((await fax.state()).status, 'active');
+  await fax.run('release');
+  assert.equal((await fax.state()).status, 'released');
+});
+
+test('a replacement bridge session cannot release a window as a routine handoff', async t => {
+  const fax = await setup(t, { bridge:{ result:{ server:'sexdisplay', pd:1, bytes:4 } } });
+  const elf = join(fax.dir, 'fixture.elf');
+  await writeFile(elf, Buffer.from([0x7f,0x45,0x4c,0x46]));
+  await fax.run('hotswap', ['sexdisplay', elf]);
+  await fax.setBridge({ status:{ fax_session:'fixture-session-2', fax_reservation:'' } });
+  await assert.rejects(fax.run('release'), /session changed.*reconciliation/);
+  assert.equal((await fax.state()).status, 'reconcile');
+  assert.equal((await fax.calls()).some(call => call.method === 'fax_release'), false);
 });
 
 test('OTA for an image run requires the matching lease, unchanged proof and verified image bytes', async t => {
@@ -232,11 +316,13 @@ test('OTA for an image run requires the matching lease, unchanged proof and veri
   const { id } = await fax.op('x17_request', { purpose:'Verify pinned run', buildId:runId, durationMinutes:5 });
   const { lease } = await claimX17(fax.operator, fax.projectId);
   const forLease = (command, args) => fax.run(command, args, {
-    id, env:{ ...process.env, FAX_TETHER_BIN:join(fax.dir, 'bridge.mjs'), FAX_X17_CLAIM:lease.claim },
+    id, env:{ ...process.env, FAX_TETHER_BIN:join(fax.dir, 'bridge.mjs'), FAX_X17_CLAIM:lease.claim, FAX_TETHER_LEASE_KEY:testKey },
   });
 
   const apply = () => forLease('ota_run', [runId, release]);
   const verifyBoot = () => forLease('boot_run', [runId]);
+  await assert.rejects(forLease('ota_push', [release]), /Use ota_run/);
+  assert.deepEqual(await mutations(), []);
   await writeFile(imagePath, Buffer.alloc(image.length, 2));
   await assert.rejects(apply(), /failed its Fax digest check/);
   assert.deepEqual(await mutations(), []);

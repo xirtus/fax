@@ -99,7 +99,7 @@ See the [SexOS build guide](native/sexos/README.md) for the freestanding x86-64 
 
 ### Device test and image workers
 
-Run the [x17 adapter](fax-x17.mjs) on the host paired with SexOS. Use **Ops** to queue and assign a test window, then claim it locally. Keep the returned claim in the local environment as `FAX_X17_CLAIM`. A restart or ambiguous mutation returns the Fax queue to reconciliation. Tether still owns capability and kill-switch decisions, including for signed release work. The central queue covers actions that go through Fax. Operators should coordinate existing direct Tether sessions before adopting the queue for shared tests.
+Run the [x17 adapter](fax-x17.mjs) on the host paired with SexOS. Use **Ops** to queue and assign a test window, then claim it locally. Keep the returned claim in the local environment as `FAX_X17_CLAIM`. A restart or ambiguous mutation returns the Fax queue to reconciliation. Tether still owns capability and kill-switch decisions, including for signed release work. Device-changing Fax commands require a guarded Tether bridge on the paired host. Give the bridge service `TETHER_FAX_LEASE_KEY` and the Fax adapter `FAX_TETHER_LEASE_KEY` with the same locally generated 32-byte base64url value. Keep that value outside Git. The guarded bridge admits device writes only under the matching active reservation. Start `node fax-x17.mjs PROJECT LEASE hold` to renew the reservation between actions. Stop that command before using `release`. If the bridge or lease is lost, Fax requires reconciliation before another window can start.
 
 ```sh
 node fax-x17.mjs claim PROJECT_ID
