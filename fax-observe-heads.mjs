@@ -102,6 +102,7 @@ async function fetchHead(fetcher, token, source) {
   const payload = await readGitHub(response);
   const head = oid(pull ? payload?.head?.sha : payload?.object?.sha);
   const baseHead = pull ? oid(payload?.base?.sha) : null;
+  const baseRef = pull && typeof payload?.base?.ref === 'string' ? `refs/heads/${payload.base.ref}` : null;
   const reportedRepo = payload?.base?.repo?.full_name;
   const identityMatches = pull
     ? payload?.number === Number(pull) && typeof reportedRepo === 'string' && reportedRepo.toLowerCase() === source.repo
@@ -110,7 +111,7 @@ async function fetchHead(fetcher, token, source) {
   if (!head || !identityMatches) {
     throw new ObservationError('GitHub did not confirm the exact configured repository, ref, and commit.');
   }
-  return { head: pull && payload.state === 'closed' ? null : head, baseHead };
+  return { head: pull && payload.state === 'closed' ? null : head, baseHead, baseRef };
 }
 
 function operation(client, projectId, op, fields = {}) {
@@ -128,16 +129,18 @@ function conflict(error) {
 
 async function requeueManifest(client, projectId, prior, fetched, current) {
   try {
-    const baseHead = oid(prior.manifest?.baseHead);
+    let baseHead = oid(prior.manifest?.baseHead);
     if (!baseHead || !Array.isArray(prior.manifest?.entries) || !prior.manifest.entries.length) {
       throw new Error('Fax returned an invalid moved manifest.');
     }
     const baseSource = prior.manifest.baseSource ? normalizedSource(prior.manifest.baseSource) : null;
     if (baseSource) {
       const key = sourceKey(baseSource);
-      if (fetched.get(key)?.head !== baseHead || current.get(key) !== baseHead) {
-        return { status: 'skipped', reason: 'The tracked base has changed or lacks a fresh observation.', previousId: prior.id };
+      const observedBase = fetched.get(key)?.head;
+      if (!observedBase || current.get(key) !== observedBase) {
+        return { status: 'skipped', reason: 'The tracked base lacks a fresh observation.', previousId: prior.id };
       }
+      baseHead = observedBase;
     }
     const entries = [];
     let hasPullRequest = false;
@@ -153,7 +156,11 @@ async function requeueManifest(client, projectId, prior, fetched, current) {
       }
       if (pullPattern.test(source.ref)) {
         hasPullRequest = true;
-        if (observation.baseHead !== baseHead) {
+        if (baseSource && (source.repo !== baseSource.repo || observation.baseRef !== baseSource.ref)) {
+          return { status: 'skipped', reason: 'The PR does not target the tracked base branch.', previousId: prior.id };
+        }
+        // The PR's base SHA can lag the branch ref; the tracked branch is authoritative.
+        if (!baseSource && observation.baseHead !== baseHead) {
           return { status: 'skipped', reason: 'The live PR base does not match the pinned image base.', previousId: prior.id };
         }
       }

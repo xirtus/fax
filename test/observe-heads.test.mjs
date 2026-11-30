@@ -10,10 +10,10 @@ const newer = 'd'.repeat(40);
 const pull = { repo: 'xirtus/sexos', ref: 'refs/pull/42/head' };
 const branch = { repo: 'xirtus/sexos', ref: 'refs/heads/topic/Feature' };
 
-function githubPull(head, base = baseHead, state = 'open', number = 42) {
+function githubPull(head, base = baseHead, state = 'open', number = 42, baseRef = 'master') {
   return Response.json({
     number, state, head: { sha: head, repo: { full_name: 'another-owner/sexos' } },
-    base: { sha: base, repo: { full_name: 'Xirtus/SexOS' } },
+    base: { sha: base, ref: baseRef, repo: { full_name: 'Xirtus/SexOS' } },
   });
 }
 
@@ -221,7 +221,7 @@ test('a closed pull request withdraws its current head and preserves historical 
   assert.throws(() => image(pull, original), { status: 409 });
 });
 
-test('automatic reruns keep the tracked branch and stop when the base advances', async t => {
+test('automatic reruns pin the tracked branch even when GitHub reports an older PR base SHA', async t => {
   const { client, config, operation, setHead } = setup(t);
   const baseSource = { ...branch, ref: 'refs/heads/master' };
   setHead(pull, original);
@@ -229,17 +229,26 @@ test('automatic reruns keep the tracked branch and stop when the base advances',
   operation('image_enqueue', { title: 'Track the base', baseHead, baseSource,
     entries: [{ ...pull, head: original, checks: ['Boot'] }] });
   const settings = { ...config, sources: [baseSource, pull], requeueMoved: true };
-  const fetcher = (base, head) => async url => url.includes('/pulls/') ? githubPull(head, base)
+  const fetcher = (base, head, prBase = base, prRef = 'master') => async url => url.includes('/pulls/')
+    ? githubPull(head, prBase, 'open', 42, prRef)
     : Response.json({ ref: baseSource.ref, object: { type: 'commit', sha: base } });
   const rerun = await observeHeads(client, settings, { fetcher: fetcher(baseHead, moved) });
   assert.equal(rerun.requeue.status, 'queued');
   const fresh = operation('image_run', { id: rerun.requeue.id }).run;
   assert.deepEqual(fresh.manifest.baseSource, baseSource);
-  const afterBaseMove = await observeHeads(client, settings, { fetcher: fetcher(newer, moved) });
-  assert.equal(afterBaseMove.requeue.status, 'skipped');
-  assert.match(afterBaseMove.requeue.reason, /tracked base has changed/);
+  const retargeted = await observeHeads(client, settings, { fetcher: fetcher(newer, moved, newer, 'different') });
+  assert.equal(retargeted.requeue.status, 'skipped');
+  assert.match(retargeted.requeue.reason, /does not target/);
   assert.equal(operation('state').images.runs.length, 2);
   assert.deepEqual(operation('image_claim'), { run: null });
+  const afterBaseMove = await observeHeads(client, settings, { fetcher: fetcher(newer, moved, baseHead) });
+  assert.equal(afterBaseMove.requeue.status, 'queued');
+  const { run } = operation('image_claim');
+  assert.equal(run.id, afterBaseMove.requeue.id);
+  assert.deepEqual(run.manifest, { baseHead: newer, baseSource, entries: [{ ...pull, head: moved, checks: ['Boot'] }] });
+  const history = operation('image_run', { id: fresh.id }).run;
+  assert.equal(history.manifest.baseHead, baseHead);
+  assert.equal(history.moved, true);
 });
 
 test('a moved PR base and a branch-only manifest stay off automatic rollforward', async t => {
