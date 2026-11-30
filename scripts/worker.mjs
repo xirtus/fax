@@ -7,6 +7,7 @@ import { isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { pathToFileURL } from 'node:url'
 import { readAcpCommand, runAcpPlan } from './acp-plan.mjs'
+import { readClaudePlan, runClaudePlan } from './claude-plan.mjs'
 import { readCodexPlan, runCodexPlan } from './codex-plan.mjs'
 import { launchWorkerChild, stopWorkerChild, workerChildEnvironment } from './child-process.mjs'
 import { prepareRun, promoteRun, publishRun, readGitPolicies, recordRun } from './git-run.mjs'
@@ -63,9 +64,14 @@ function readFallbacks(raw) {
 }
 
 class ProviderLimit extends Error {
-  constructor(status, retryAfter) {
-    super(status === 402 ? 'The planning provider requires payment (HTTP 402).'
-      : 'The planning provider is rate limiting requests (HTTP 429).')
+  constructor(status, retryAfter, evidence = {}) {
+    const messages = {
+      402: 'The planning provider requires payment (HTTP 402).',
+      429: 'The planning provider is rate limiting requests (HTTP 429).',
+      credits: 'The planning provider reported insufficient AI credits.',
+    }
+    super(messages[status])
+    this.evidence = evidence
     const delay = retryAfter?.trim() ?? ''
     const retryMs = /^\d+$/.test(delay) ? Number(delay) * 1000 : Date.parse(delay) - Date.now()
     this.cooldown = Number.isFinite(retryMs) ? Math.min(Math.max(retryMs, 1000), 15 * 60_000) : 60_000
@@ -88,16 +94,18 @@ function settings(env, args) {
   let plan
   if (modes.includes('plan')) {
     const model = env.FAX_PLAN_MODEL?.trim()
-    if (model?.length > 180 || (!model && !['acp', 'codex'].includes(planProvider))) {
+    if (model?.length > 180 || (!model && !['acp', 'claude', 'codex'].includes(planProvider))) {
       throw new Error('Set FAX_PLAN_MODEL to the requested model ID (180 characters maximum)')
     }
     if (planProvider === 'acp') {
       plan = { provider: 'acp', command: readAcpCommand(env.FAX_ACP_COMMAND), model }
+    } else if (planProvider === 'claude') {
+      plan = { provider: 'claude', ...readClaudePlan(env), model }
     } else if (planProvider === 'codex') {
       plan = { provider: 'codex', ...readCodexPlan(env), model }
     } else {
       if (!Object.hasOwn(providers, planProvider)) {
-        throw new Error('FAX_PLAN_PROVIDER accepts openai, anthropic, gemini, acp, or codex')
+        throw new Error('FAX_PLAN_PROVIDER accepts openai, anthropic, gemini, acp, claude, or codex')
       }
       const base = endpoint(env.FAX_PLAN_BASE_URL || providers[planProvider][0], 'FAX_PLAN_BASE_URL')
       const credentialEndpoint = planProvider === 'openai'
@@ -237,10 +245,11 @@ function textParts(parts) {
 
 async function askPlan(plan, assignment, signal) {
   const { provider, base, command, model, key } = plan
-  if (provider === 'acp' || provider === 'codex') {
+  if (['acp', 'claude', 'codex'].includes(provider)) {
     const prompt = `${planningInstructions}\n\nAssignment data:\n${assignment}`
-    return provider === 'codex' ? runCodexPlan(run, plan, prompt, signal)
-      : runAcpPlan(command, prompt, { env: workerChildEnvironment(), signal })
+    if (provider === 'codex') return runCodexPlan(run, plan, prompt, signal)
+    if (provider === 'claude') return runClaudePlan(run, plan, prompt, signal)
+    return runAcpPlan(command, prompt, { env: workerChildEnvironment(), signal })
   }
   let url
   let body
@@ -283,11 +292,12 @@ async function plan(config, task, signal) {
     })),
     roster: (task.roster ?? []).map(({ username, role, online }) => ({ username, role, online })),
   })
-  const { text, model, sessionId } = await askPlan(config.plan, assignment, signal)
+  const { text, model, sessionId, limit } = await askPlan(config.plan, assignment, signal)
   if (typeof text !== 'string' || !text.trim()) throw new Error('The planning provider returned no answer')
   const presence = typeof model === 'string' && model.trim()
     ? { model: bound(model.trim(), 180), modelSource: 'runtime' }
     : configuredPresence(config)
+  if (limit === 'credits') throw new ProviderLimit(limit, '900', { sessionId, ...presence })
   const { result, tasks } = extractPlan(text, task.roster ?? [], task.agent)
   let note = ''
   if (tasks.length) {
@@ -532,7 +542,7 @@ async function work(config, task) {
       config.planBlockedUntil = Date.now() + error.cooldown
     }
     console.error(`Task ${task.id} failed: ${error.message}`)
-    output = { ok: false, result: bound(error.message, maxResult) }
+    output = { ok: false, result: bound(error.message, maxResult), ...limit?.evidence }
   } finally {
     clearInterval(timer)
     await renewal
@@ -542,6 +552,8 @@ async function work(config, task) {
     const backup = config.fallbacks.get(task.projectId)
     if (backup && backup !== task.agent) {
       try {
+        const { model, modelSource } = limit.evidence
+        if (model) await api(config, 'heartbeat', { device: config.device, status: 'working', ...claim, model, modelSource }, signal)
         await api(config, 'handoff', { ...claim, agent: backup, automatic: true, reason: limit.message }, signal)
         console.info(`Task ${task.id} handed off to @${backup}.`)
         return true

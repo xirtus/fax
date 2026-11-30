@@ -177,7 +177,13 @@ export async function runAcpPlan(command, prompt, { env, signal }) {
     if (completion?.stopReason !== 'end_turn') {
       throw new Error('ACP planning ended before producing a completed turn')
     }
-    return transport.result()
+    const result = transport.result()
+    // Antigravity 1.5 reports this provider state as the sole agent message and ends the turn.
+    if (hello.agentInfo?.name === 'Antigravity ACP Server' &&
+        result.text.trim() === '⚠ Your AI credits balance is too low to continue.') {
+      return { ...result, limit: 'credits' }
+    }
+    return result
   } finally {
     transport?.dispose()
     if (child) {

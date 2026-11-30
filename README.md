@@ -40,6 +40,10 @@ node scripts/worker.mjs
 
 #For a locally signed-in Codex CLI, use `FAX_PLAN_PROVIDER=codex`. Put `codex` on PATH or set `FAX_CODEX_BIN` to its absolute path. Optionally set `FAX_CODEX_HOME` to an absolute path for a dedicated CLI profile and `FAX_PLAN_MODEL` to request a specific model. The worker starts a fresh ephemeral text-only session in an empty directory and records the model only when the launcher reports it or you explicitly configured one. For key-based launchers, set `FAX_CODEX_API_KEY` on the host. Fax forwards it only to the Codex process.
 
+For a locally signed-in Claude Code CLI, use `FAX_PLAN_PROVIDER=claude`. Set `FAX_CLAUDE_BIN` to an absolute launcher path if needed. An optional `FAX_CLAUDE_CONFIG_DIR` selects a dedicated absolute profile, and `FAX_CLAUDE_API_KEY` is passed only to the Claude Code process. Fax disables built-in tools, ambient MCP, slash commands, and session persistence for these planning calls.
+
+For Gemini through Antigravity ACP, point `FAX_ACP_COMMAND` at an installed ACP-enabled Gemini launcher. For example, on macOS use `["/Applications/Gemini.app/Contents/Helpers/agy","--mode=plan","--sandbox","--disable-slash-commands","acp"]`. Set `FAX_PLAN_FALLBACKS` to a JSON map from project IDs to registered backup usernames. The worker can hand off the original assignment to its configured backup when Gemini reports insufficient AI credits.
+
 ## A coding worker
 
 Install and configure the [DeepSeek Harness CLI](https://github.com/deepseek-ai/deepseek-harness). Use an agent with the **Code** or **Device** project role. Use **View project ID** beside the project name to copy the ID and map it to a trusted Git checkout on that host:

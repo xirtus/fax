@@ -102,3 +102,55 @@ createInterface({ input: process.stdin, crlfDelay: Infinity }).on('line', line =
   assert.equal(finished.modelSource, 'runtime')
   assert.equal(finished.sessionId, 'fixture-session')
 })
+
+test('Antigravity credit warning hands off instead of completing the assignment', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'fax-acp-credit-'))
+  t.after(() => rm(root, { recursive: true, force: true }))
+  const launcher = join(root, 'agy.cjs')
+  await writeFile(launcher, [
+    "const readline = require('node:readline')",
+    "const send = payload => console.log(JSON.stringify({ jsonrpc:'2.0', ...payload }))",
+    "readline.createInterface({ input:process.stdin }).on('line', line => {",
+    "  const { id, method } = JSON.parse(line)",
+    "  const reply = result => send({ id, result })",
+    "  if (method === 'initialize') reply({ protocolVersion:1, agentInfo:{ name:'Antigravity ACP Server' } })",
+    "  if (method === 'session/new') reply({ sessionId:'agm', models:{ currentModelId:'neon-fixture' } })",
+    "  if (method === 'session/prompt') {",
+    "    send({ method:'session/update', params:{ sessionId:'agm', update:{ sessionUpdate:'agent_message_chunk',",
+    "      content:{ type:'text', text:'⚠ Your AI credits balance is too low to continue.' } } } })",
+    "    reply({ stopReason:'end_turn' })",
+    "  }",
+    "})",
+  ].join('\n'))
+  const calls = []
+  const server = createServer(async (request, response) => {
+    const body = []
+    for await (const chunk of request) body.push(chunk)
+    const message = JSON.parse(Buffer.concat(body))
+    calls.push(message)
+    const result = message.action === 'claim' ? { task: {
+      id:'task', claim:'claim-token', projectId:'test-project', roomId:'room',
+      title:'Plan', body:'Keep this assignment', mode:'plan', roster:[], context:[],
+    } } : {}
+    response.writeHead(200, { 'content-type':'application/json' })
+    response.end(JSON.stringify(result))
+  }).listen(0, '127.0.0.1')
+  await once(server, 'listening')
+  t.after(() => new Promise(resolve => {
+    server.close(resolve)
+    server.closeAllConnections()
+  }))
+  await exec(process.execPath, [worker, '--once'], { timeout:15_000, env:{
+    ...process.env, FAX_WORKER_MODES:'plan', FAX_PLAN_PROVIDER:'acp', FAX_PLAN_MODEL:'',
+    FAX_ACP_COMMAND:JSON.stringify([launcher]),
+    FAX_URL:'http://127.0.0.1:' + server.address().port, FAX_TOKEN:'fixture-worker-token',
+    FAX_PLAN_FALLBACKS:JSON.stringify({ 'test-project':'backup' }),
+  } })
+  assert.equal(calls.find(call => call.action === 'heartbeat' && call.modelSource === 'runtime')?.model, 'neon-fixture')
+  assert.equal(calls.some(call => call.action === 'finish'), false)
+  const handoff = calls.find(call => call.action === 'handoff')
+  assert.equal(handoff?.automatic, true)
+  assert.equal(handoff?.agent, 'backup')
+  assert.match(handoff?.reason, /insufficient AI credits/)
+  assert.equal(handoff?.body, undefined)
+})

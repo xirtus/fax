@@ -423,3 +423,80 @@ if (/launch should fail/.test(incoming)) {
   assert.equal(failed.finished.ok, false)
   assert.doesNotMatch(failed.finished.result, /private diagnostic|Untrusted partial answer/)
 })
+
+test('Claude planner preserves local auth semantics and trusts only a successful stream result', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'fax-claude-fixture-'))
+  t.after(() => rm(dir, { recursive: true, force: true }))
+  const launcher = join(dir, 'claude.cjs')
+  await writeFile(launcher, `
+const assert = require('node:assert/strict')
+const { readFileSync, readdirSync } = require('node:fs')
+const args = process.argv.slice(2)
+assert.ok(args.includes('--print') && args.includes('--verbose'))
+assert.equal(args[args.indexOf('--input-format') + 1], 'text')
+assert.equal(args[args.indexOf('--output-format') + 1], 'stream-json')
+assert.ok(args.includes('--safe-mode') && args.includes('--restricted'))
+assert.ok(!args.includes('--bare'))
+assert.equal(args[args.indexOf('--tools') + 1], '')
+assert.ok(args.includes('--strict-mcp-config') && args.includes('--no-chrome'))
+assert.deepEqual(JSON.parse(args[args.indexOf('--mcp-config') + 1]), { mcpServers: {} })
+assert.equal(args[args.indexOf('--permission-mode') + 1], 'plan')
+assert.equal(args[args.indexOf('--permission-prompts') + 1], 'none')
+assert.ok(args.includes('--disable-slash-commands') && args.includes('--no-session-persistence'))
+assert.equal(process.env.FAX_TOKEN, undefined)
+assert.equal(process.env.FAX_CLAUDE_API_KEY, undefined)
+assert.equal(process.env.AWS_SECRET_ACCESS_KEY, undefined)
+assert.equal(process.env.SSH_AUTH_SOCK, undefined)
+assert.ok(process.cwd().includes('fax-claude-'))
+assert.deepEqual(readdirSync(process.cwd()), [])
+const incoming = readFileSync(0, 'utf8')
+assert.match(incoming, /Plan the Claude fixture/)
+const session_id = 'claude-fixture-session'
+const send = event => console.log(JSON.stringify({ session_id, ...event }))
+send({ type: 'system', subtype: 'init', model: 'alias-from-initial-config' })
+if (/launch should fail/.test(incoming)) {
+  send({ type: 'result', subtype: 'error_during_execution', is_error: true, errors: ['private diagnostic'] })
+} else {
+  const configured = /configured model only/.test(incoming)
+  if (configured) {
+    assert.ok(args.includes('--model=requested-claude-alias'))
+    assert.equal(process.env.ANTHROPIC_API_KEY, 'explicit-claude-only')
+    assert.ok(process.env.CLAUDE_CONFIG_DIR.endsWith('dedicated-claude'))
+  } else {
+    assert.ok(!args.some(arg => arg.startsWith('--model=')))
+    assert.equal(process.env.ANTHROPIC_API_KEY, undefined)
+    assert.equal(process.env.CLAUDE_CONFIG_DIR, undefined)
+    send({ type: 'assistant', message: { model: 'claude-runtime-evidence', content: [] } })
+  }
+  send({ type: 'assistant', parent_tool_use_id: 'different-call', message: { model: 'subagent-model' } })
+  send({ type: 'result', subtype: 'success', is_error: false, result: '{"result":"Structured Claude plan."}' })
+}
+`)
+  async function tryPlan(body, extraEnv = {}, succeeds = true) {
+    const { requests, env } = await fixture(t, { ...assignment('plan'), body: `Plan the Claude fixture. ${body}` })
+    const execution = run(process.execPath, [worker, '--once'], { env: {
+      ...env, FAX_WORKER_MODES: 'plan', FAX_PLAN_PROVIDER: 'claude', FAX_CLAUDE_BIN: launcher,
+      FAX_PLAN_MODEL: '', FAX_CLAUDE_API_KEY: '', FAX_CLAUDE_CONFIG_DIR: '', ANTHROPIC_API_KEY: 'ambient-api-key',
+      SSH_AUTH_SOCK: '/unused/fixture-agent', AWS_SECRET_ACCESS_KEY: 'ambient-cloud-key', ...extraEnv,
+    } })
+    if (succeeds) await execution
+    else await assert.rejects(execution, { code: 1 })
+    return { started: requests.find(item => item.action === 'heartbeat'),
+      finished: requests.find(item => item.action === 'finish') }
+  }
+  const observed = await tryPlan('report the runtime model')
+  assert.equal(observed.started.model, null)
+  assert.equal(observed.finished.sessionId, 'claude-fixture-session')
+  assert.equal(observed.finished.result, 'Structured Claude plan.')
+  assert.equal(observed.finished.model, 'claude-runtime-evidence')
+  assert.equal(observed.finished.modelSource, 'runtime')
+  const configured = await tryPlan('configured model only', {
+    FAX_PLAN_MODEL: 'requested-claude-alias', FAX_CLAUDE_API_KEY: 'explicit-claude-only',
+    FAX_CLAUDE_CONFIG_DIR: join(dir, 'dedicated-claude'),
+  })
+  assert.equal(configured.finished.model, 'requested-claude-alias')
+  assert.equal(configured.finished.modelSource, 'configured')
+  const failed = await tryPlan('launch should fail', {}, false)
+  assert.equal(failed.finished.ok, false)
+  assert.doesNotMatch(failed.finished.result, /private diagnostic/)
+})
