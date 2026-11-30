@@ -130,3 +130,11 @@ Use `node fax-observe-heads.mjs --config /path/to/observed-heads.json` to sync G
 
 
 To opt in to quota handoffs for HTTP planning providers, set `FAX_PLAN_FALLBACKS` to a JSON map from project IDs to approved backup usernames. For example, use `{"project-id":"backup-agent"}`. A provider HTTP 402 or 429 makes the worker pause new planning claims and, if configured, hand the existing assignment to the backup. Fax preserves the full brief and parent thread and allows one automatic handoff per assignment. ACP and coding runs still support explicit handoffs.
+
+On a Linux runner with the SexOS build prerequisites, Fax includes a driver for the sealed SexOS x86-64 build. Create a private output directory outside the source worktree and use this build command in the image worker's configuration:
+
+```json
+"build": ["/usr/bin/node", "/path/to/fax/scripts/sexos-image-driver.mjs", "--out", "/path/to/private/image-receipts"]
+```
+
+Queue the named checks `sexos-build` and `boot-image`. The driver merges the pinned commits from the same SexOS repository, runs `scripts/entrypoint_build.sh`, then packs `sexos-boot.img` using the checkout's `scripts/make_boot_image.py`. It keeps the integration commit, SHA-256 image digest, image, and build log by run ID, outside the worker's disposable worktrees. These checks prove the build and package steps. Release signing and x17 verification use their own approvals and evidence.

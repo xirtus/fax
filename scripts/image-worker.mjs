@@ -240,7 +240,7 @@ async function build(config, run, signal) {
     const input = join(scratch, 'build-input.json')
     const proof = join(scratch, 'build-proof.json')
     await writeFile(input, JSON.stringify({ version: 1, id: run.id, digest: run.digest,
-      baseHead: manifest.baseHead, ...selected }), { mode: 0o400 })
+      baseRepository: config.baseRepository, baseHead: manifest.baseHead, ...selected }), { mode: 0o400 })
     await command(config.build[0], config.build.slice(1), {
       cwd: selected.baseWorktree, env: { ...workerChildEnvironment(config.inheritEnv), FAX_IMAGE_INPUT: input, FAX_IMAGE_PROOF: proof },
       signal, timeout: config.timeoutMs, error: 'The configured image builder did not complete successfully',
