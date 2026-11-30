@@ -1,8 +1,10 @@
 import { readFile } from 'node:fs/promises';
 import { RequestError } from '../../store.mjs';
+import { DevicePairing } from './device.mjs';
 
 const PAGE = '/auth/leeloo';
 const SCRIPT = '/auth/leeloo.js';
+const DEVICE = '/auth/leeloo/device';
 const TTL_SECONDS = 300;
 const ROLES = new Set(['chat', 'plan', 'code']);
 const projectPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
@@ -69,7 +71,7 @@ function sessionCookie(header, name) {
 
 const json = data => ({ contentType: 'application/json; charset=utf-8', body: JSON.stringify(data) });
 
-export async function createLeelooEntry(rawConfig, { leelooSession, SESSION_COOKIE } = {}) {
+export async function createLeelooEntry(rawConfig, { leelooSession, SESSION_COOKIE, deviceNow } = {}) {
   const config = checkLeelooConfig(rawConfig);
   if (typeof leelooSession !== 'function' || SESSION_COOKIE !== 'leeloo_session') {
     throw new Error('Load the pinned Leeloo Passport verifier.');
@@ -78,9 +80,19 @@ export async function createLeelooEntry(rawConfig, { leelooSession, SESSION_COOK
     readFile(new URL('./page.html', import.meta.url)),
     readFile(new URL('./page.js', import.meta.url)),
   ]);
+  const pairing = new DevicePairing(config.origin + PAGE, deviceNow);
   return async function sessionEntry({ req, path, readJson, mintGrant }) {
-    if (path !== PAGE && path !== SCRIPT) return null;
+    if (path !== PAGE && path !== SCRIPT && path !== DEVICE) return null;
     if (req.headers.host !== config.host) throw new RequestError(403, 'Use the configured HTTPS Passport host.');
+    if (path === DEVICE) {
+      if (req.method !== 'POST') throw new RequestError(405, 'Use POST for device pairing.');
+      const payload = await readJson();
+      if (only(payload, ['action']) && payload.action === 'start') return json(pairing.start());
+      if (only(payload, ['action', 'deviceCode']) && payload.action === 'poll') {
+        return json(pairing.poll(payload.deviceCode, mintGrant));
+      }
+      throw new RequestError(400, 'Choose a device pairing action.');
+    }
     if (['GET', 'HEAD'].includes(req.method)) {
       return path === PAGE ? { contentType: 'text/html; charset=utf-8', body: page }
         : { contentType: 'text/javascript; charset=utf-8', body: script };
@@ -100,9 +112,10 @@ export async function createLeelooEntry(rawConfig, { leelooSession, SESSION_COOK
       }
     }
     const payload = await readJson();
-    if (!only(payload, ['action', 'projectId']) || !['projects', 'exchange'].includes(payload.action)
-      || (payload.action === 'projects' && Object.hasOwn(payload, 'projectId'))
-      || (payload.action === 'exchange' && (typeof payload.projectId !== 'string' || !projectPattern.test(payload.projectId)))) {
+    const actions = { projects: ['action'], exchange: ['action', 'projectId'], approveDevice: ['action', 'projectId', 'userCode'] };
+    if (!only(payload, ['action', 'projectId', 'userCode']) || typeof payload.action !== 'string'
+      || !Object.hasOwn(actions, payload.action) || !only(payload, actions[payload.action])
+      || (payload.action !== 'projects' && (typeof payload.projectId !== 'string' || !projectPattern.test(payload.projectId)))) {
       throw new RequestError(400, 'Choose a Fax project using your verified Passport session.');
     }
     const scopes = principal(verified?.principalId) ? config.enrollments.get(verified.principalId) : null;
@@ -113,10 +126,12 @@ export async function createLeelooEntry(rawConfig, { leelooSession, SESSION_COOK
     if (!principal(verified?.principalId)) throw new RequestError(401, 'Sign in to Leeloo Passport first.');
     const binding = scopes?.get(payload.projectId);
     if (!binding) throw new RequestError(403, 'This Passport account has no enrollment for that project.');
-    const { token, expiresAt } = mintGrant({
+    const enrollment = {
       principalId: verified.principalId, projectId: binding.projectId, username: binding.username,
       role: binding.role, ttlSeconds: TTL_SECONDS,
-    });
+    };
+    if (payload.action === 'approveDevice') return json(pairing.approve(payload.userCode, enrollment));
+    const { token, expiresAt } = mintGrant(enrollment);
     return json({ token, expiresAt, projectId: binding.projectId });
   };
 }

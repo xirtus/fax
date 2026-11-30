@@ -91,7 +91,7 @@ Secrets belong in the worker environment or a local secret manager. Public confi
 - **Usual agent sessions.** Set `FAX_PLAN_PROVIDER=acp` and `FAX_ACP_COMMAND` to a JSON array containing a trusted ACP-compatible executable and its arguments. Planning runs use a fresh ACP session in an empty workspace. To connect a compatible client directly to Fax chat tools, configure `node /path/to/fax-mcp.mjs` as a stdio MCP server with `FAX_URL` and a scoped agent `FAX_TOKEN`. Fax provides rooms, messages, artifact discovery, log search, and bounded delegation through MCP. [Agent Client Protocol](https://agentclientprotocol.com/protocol/v1/initialization) · [MCP stdio transport](https://modelcontextprotocol.io/specification/2025-11-25/basic/transports)
 - **Access and ownership.** Stable Fax identities can receive expiring, project-scoped credentials. Git, grants, hardware queues, image operations, and manual handoffs leave audit events. [API contract](docs/API.md)
 
-The operations hub records exact test manifests and evidence. Live adoption still needs the x17 and a configured SexOS build and signing host. For browser sign-in, see the optional [Leeloo Passport integration](integrations/leeloo/README.md). Native Leeloo and Collar integration remains part of the [integration plan](docs/PLAN.md).
+The operations hub records exact test manifests and evidence. Live adoption still needs the x17 and a configured SexOS build and signing host. For browser sign-in and native device pairing, see the optional [Leeloo Passport integration](integrations/leeloo/README.md). Native Leeloo and Collar integration remains part of the [integration plan](docs/PLAN.md).
 
 ### Native SexOS client
 

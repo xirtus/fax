@@ -8,7 +8,10 @@ mod api;
 mod ui;
 
 use alloc::{collections::BTreeMap, format, string::String, vec::Vec};
-use api::{Failure, LogRecord, LogRecords, LogStream, LogStreams, Snapshot, Transfer};
+use api::{
+    Failure, LogRecord, LogRecords, LogStream, LogStreams, PassportChallenge, PassportReply,
+    Snapshot, Transfer,
+};
 use serde_json::{json, Value};
 use sex_app::{Event, RichTextInput, TextMode, Window};
 use sex_pdx::{app_key, app_pointer::Kind};
@@ -30,6 +33,18 @@ enum RequestKind {
     OpenRoom { project: String },
     LogStreams,
     LogRecords(LogRequest),
+    PassportStart,
+    PassportPoll,
+}
+
+struct Passport {
+    api_url: String,
+    verification_uri: String,
+    user_code: String,
+    device_code: Option<Zeroizing<String>>,
+    interval_ms: u64,
+    deadline: u64,
+    next_poll: u64,
 }
 
 struct LogRequest {
@@ -74,6 +89,7 @@ struct App {
     token: RichTextInput,
     composer: RichTextInput,
     logs: Option<Logs>,
+    passport: Option<Passport>,
     drafts: BTreeMap<String, String>,
     focus_token: bool,
     status: String,
@@ -98,6 +114,7 @@ impl App {
             token: field(TextMode::Password, "Fax access token", 256),
             composer: field(TextMode::SingleLineProse, "Message this room", 8_000),
             logs: None,
+            passport: None,
             drafts: BTreeMap::new(),
             focus_token: false,
             status: String::new(),
@@ -177,11 +194,142 @@ impl App {
         self.select(window, None, None, false);
     }
 
+    fn start_passport(&mut self, window: &mut Window) {
+        if self.passport.is_some() || self.connection.is_some() || self.pending.is_some() {
+            return;
+        }
+        let Some(api_url) = api::endpoint(self.endpoint.text()) else {
+            self.status = "Enter the trusted HTTPS Fax address first.".into();
+            self.focus_token = false;
+            return;
+        };
+        let Some((_, verification_uri)) = api::passport_urls(&api_url) else {
+            return;
+        };
+        self.passport = Some(Passport {
+            api_url,
+            verification_uri,
+            user_code: String::new(),
+            device_code: None,
+            interval_ms: 5_000,
+            next_poll: u64::MAX,
+            deadline: u64::MAX,
+        });
+        self.status = "Starting Leeloo sign-in…".into();
+        self.passport_request(
+            window,
+            json!({"action": "start"}),
+            RequestKind::PassportStart,
+        );
+    }
+
+    fn passport_request(&mut self, window: &mut Window, body: Value, kind: RequestKind) {
+        let Some(passport) = &self.passport else {
+            return;
+        };
+        match Transfer::passport(window, &passport.api_url, &body) {
+            Ok(transfer) => self.pending = Some(Pending { transfer, kind }),
+            Err(error) => {
+                self.fail_passport(window, error, matches!(kind, RequestKind::PassportPoll));
+            }
+        }
+    }
+
+    fn cancel_passport(&mut self, window: &mut Window) {
+        if self.passport.take().is_some() {
+            if let Some(mut pending) = self.pending.take() {
+                pending.transfer.cancel(window);
+            }
+        }
+        self.status.clear();
+    }
+
+    fn accept_passport_start(&mut self, window: &mut Window, bytes: &[u8]) -> bool {
+        let Ok(payload) = serde_json::from_slice::<PassportChallenge>(bytes) else {
+            return self.fail_passport(window, Failure::Invalid, false);
+        };
+        let Some(passport) = &mut self.passport else {
+            return false;
+        };
+        if !api::bearer(&payload.device_code)
+            || payload.device_code.len() != 43
+            || !api::is_user_code(&payload.user_code)
+            || payload.verification_uri != passport.verification_uri
+            || !(1..=300).contains(&payload.expires_in)
+            || !(5..=30).contains(&payload.interval)
+        {
+            return self.fail_passport(window, Failure::Invalid, false);
+        }
+        let now = sex_pdx::get_ticks();
+        passport.user_code = payload.user_code;
+        passport.device_code = Some(Zeroizing::new(payload.device_code));
+        passport.interval_ms = payload.interval * 1_000;
+        passport.next_poll = now.saturating_add(passport.interval_ms);
+        passport.deadline = now.saturating_add(payload.expires_in * 1_000);
+        self.status = "Waiting for approval in your browser…".into();
+        true
+    }
+
+    fn accept_passport_poll(&mut self, window: &mut Window, bytes: &[u8]) -> bool {
+        match serde_json::from_slice::<PassportReply>(bytes) {
+            Ok(PassportReply::Pending) => {
+                if let Some(passport) = &mut self.passport {
+                    passport.next_poll = sex_pdx::get_ticks().saturating_add(passport.interval_ms);
+                }
+                false
+            }
+            Ok(PassportReply::Approved {
+                token,
+                project_id,
+                expires_at,
+            }) if api::bearer(&token) && api::is_project_id(&project_id) && expires_at > 0 => {
+                let Some(passport) = self.passport.take() else {
+                    return false;
+                };
+                self.token = field(TextMode::Password, "Fax access token", 256);
+                self.connection = Some(Connection {
+                    url: passport.api_url,
+                    token: Zeroizing::new(token),
+                });
+                self.status = "Connecting to Fax…".into();
+                self.select(window, Some(project_id), None, false);
+                true
+            }
+            _ => self.fail_passport(window, Failure::Invalid, true),
+        }
+    }
+
+    fn fail_passport(&mut self, window: &mut Window, error: Failure, polling: bool) -> bool {
+        if polling && matches!(error, Failure::Http(429) | Failure::Transport(_)) {
+            if let Some(passport) = &mut self.passport {
+                if matches!(error, Failure::Http(429)) {
+                    passport.interval_ms = (passport.interval_ms + 5_000).min(30_000);
+                }
+                passport.next_poll = sex_pdx::get_ticks().saturating_add(passport.interval_ms);
+                self.status = "Waiting for approval. Retrying the connection…".into();
+                return true;
+            }
+        }
+        self.cancel_passport(window);
+        self.status = match error {
+            Failure::Http(404 | 405) if !polling => {
+                "This Fax host does not offer Leeloo sign-in.".into()
+            }
+            Failure::Http(404 | 410) if polling => "The sign-in code expired. Start again.".into(),
+            Failure::Http(403) if polling => {
+                "The approved project access changed. Start again.".into()
+            }
+            other => other.message(),
+        };
+        true
+    }
+
     fn sign_out(&mut self, window: &mut Window) {
         if let Some(mut pending) = self.pending.take() {
             pending.transfer.cancel(window);
         }
         self.connection = None;
+        self.passport = None;
         self.logs = None;
         self.snapshot = Snapshot::default();
         self.drafts.clear();
@@ -233,6 +381,21 @@ impl App {
                 Err(error) => return self.failed(window, pending.kind, error),
             }
         }
+        if let Some(passport) = &self.passport {
+            let now = sex_pdx::get_ticks();
+            if now >= passport.deadline {
+                self.cancel_passport(window);
+                self.status = "The sign-in code expired. Start again.".into();
+                return true;
+            }
+            if now >= passport.next_poll {
+                if let Some(code) = &passport.device_code {
+                    let body = json!({"action": "poll", "deviceCode": code.as_str()});
+                    self.passport_request(window, body, RequestKind::PassportPoll);
+                }
+            }
+            return false;
+        }
         if self.connection.is_some() && sex_pdx::get_ticks() >= self.next_poll {
             if let Some(logs) = &self.logs {
                 if logs.following {
@@ -280,6 +443,8 @@ impl App {
                 }
                 Err(error) => self.failed(window, RequestKind::OpenRoom { project }, error),
             },
+            RequestKind::PassportStart => self.accept_passport_start(window, bytes),
+            RequestKind::PassportPoll => self.accept_passport_poll(window, bytes),
             RequestKind::LogStreams => self.accept_log_streams(window, bytes),
             RequestKind::LogRecords(page) => self.accept_log_records(window, page, bytes),
         }
@@ -287,6 +452,9 @@ impl App {
 
     fn failed(&mut self, window: &mut Window, kind: RequestKind, error: Failure) -> bool {
         self.next_poll = sex_pdx::get_ticks().saturating_add(POLL_MS);
+        if matches!(kind, RequestKind::PassportStart | RequestKind::PassportPoll) {
+            return self.fail_passport(window, error, matches!(kind, RequestKind::PassportPoll));
+        }
         if kind.logs() && !matches!(error, Failure::Http(401)) {
             if let Some(logs) = &mut self.logs {
                 logs.following = false;
@@ -541,6 +709,8 @@ impl App {
     fn activate(&mut self, window: &mut Window, action: Action) {
         match action {
             Action::Connect => self.sign_in(window),
+            Action::StartPassport => self.start_passport(window),
+            Action::CancelPassport => self.cancel_passport(window),
             Action::Disconnect => self.sign_out(window),
             Action::Refresh => self.refresh(window),
             Action::Project(id) => self.select(window, Some(id), None, true),
@@ -600,6 +770,27 @@ impl App {
         if self.logs.is_some() {
             return self.log_event(window, event);
         }
+        if self.passport.is_some() {
+            return match event {
+                Event::Resize { .. } => true,
+                Event::Key(key) if key.code == 0x01 => {
+                    self.cancel_passport(window);
+                    true
+                }
+                Event::Pointer(p) if matches!(p.kind, Kind::Down { button: 0 }) => {
+                    if matches!(
+                        self.ui.hit(p.x.into(), p.y.into()),
+                        Some(Action::CancelPassport)
+                    ) {
+                        self.cancel_passport(window);
+                        true
+                    } else {
+                        false
+                    }
+                }
+                _ => false,
+            };
+        }
         let online = self.connection.is_some();
         let mutating = self.pending.as_ref().is_some_and(|p| !p.kind.state());
         match event {
@@ -607,6 +798,7 @@ impl App {
             Event::Key(key) if !online => {
                 match key.code {
                     0x0f => self.focus_token = !self.focus_token,
+                    0x26 if key.control => self.start_passport(window),
                     _ if self.focus_token => {
                         if self.token.handle_key(window, key).submitted {
                             self.sign_in(window);
@@ -750,7 +942,14 @@ impl App {
     }
 
     fn show(&mut self, window: &mut Window) {
-        if let Some(logs) = &mut self.logs {
+        if let Some(passport) = &self.passport {
+            self.ui.passport(
+                window,
+                &passport.verification_uri,
+                &passport.user_code,
+                &self.status,
+            );
+        } else if let Some(logs) = &mut self.logs {
             let project = self
                 .snapshot
                 .project

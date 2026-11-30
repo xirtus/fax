@@ -93,6 +93,59 @@ pub struct LogRecords {
     pub next: u64,
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PassportChallenge {
+    pub device_code: String,
+    pub user_code: String,
+    pub verification_uri: String,
+    pub expires_in: u64,
+    pub interval: u64,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "status", rename_all = "lowercase")]
+pub enum PassportReply {
+    Pending,
+    #[serde(rename_all = "camelCase")]
+    Approved {
+        token: String,
+        project_id: String,
+        expires_at: u64,
+    },
+}
+
+pub fn passport_urls(api_url: &str) -> Option<(String, String)> {
+    let api_url = endpoint(api_url)?;
+    let origin = api_url.strip_suffix("/api")?;
+    Some((
+        format!("{origin}/auth/leeloo/device"),
+        format!("{origin}/auth/leeloo"),
+    ))
+}
+
+pub fn is_user_code(value: &str) -> bool {
+    value.len() == 11
+        && value.bytes().enumerate().all(|(at, byte)| {
+            if at == 5 {
+                byte == b'-'
+            } else {
+                b"BCDFGHJKLMNPQRSTVWXZ".contains(&byte)
+            }
+        })
+}
+
+pub fn is_project_id(value: &str) -> bool {
+    value.len() == 36
+        && value.bytes().enumerate().all(|(at, byte)| {
+            if matches!(at, 8 | 13 | 18 | 23) {
+                byte == b'-'
+            } else {
+                byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)
+            }
+        })
+}
+
 #[derive(Debug)]
 pub enum Failure {
     Http(u16),
@@ -156,20 +209,40 @@ impl Transfer {
         token: &str,
         body: &Value,
     ) -> Result<Self, Failure> {
-        let target = Url::parse(url).map_err(|_| Failure::Invalid)?;
-        if !target.secure || !bearer(token) {
+        if !bearer(token) {
             return Err(Failure::Invalid);
         }
-        let json = serde_json::to_vec(body).map_err(|_| Failure::Invalid)?;
-        let auth = Zeroizing::new(format!("Bearer {token}"));
+        Self::post(window, url, Some(token), body)
+    }
+
+    pub fn passport(window: &mut Window, api_url: &str, body: &Value) -> Result<Self, Failure> {
+        let (url, _) = passport_urls(api_url).ok_or(Failure::Invalid)?;
+        Self::post(window, &url, None, body)
+    }
+
+    fn post(
+        window: &mut Window,
+        url: &str,
+        token: Option<&str>,
+        body: &Value,
+    ) -> Result<Self, Failure> {
+        let target = Url::parse(url).map_err(|_| Failure::Invalid)?;
+        if !target.secure {
+            return Err(Failure::Invalid);
+        }
+        let json = Zeroizing::new(serde_json::to_vec(body).map_err(|_| Failure::Invalid)?);
+        let auth = token.map(|token| Zeroizing::new(format!("Bearer {token}")));
+        let mut headers = Vec::from([
+            ("Content-Type", "application/json"),
+            ("Accept", "application/json"),
+        ]);
+        if let Some(auth) = &auth {
+            headers.push(("Authorization", auth.as_str()));
+        }
         let req = Request {
             method: "POST",
             url,
-            headers: &[
-                ("Content-Type", "application/json"),
-                ("Accept", "application/json"),
-                ("Authorization", auth.as_str()),
-            ],
+            headers: &headers,
             body: &json,
             trusted_origin: false,
             referrer: None,

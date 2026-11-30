@@ -30,6 +30,8 @@ const LOG_ROW: i32 = 18;
 #[derive(Clone)]
 pub enum Action {
     Connect,
+    StartPassport,
+    CancelPassport,
     Disconnect,
     Refresh,
     Project(String),
@@ -287,15 +289,15 @@ impl Painter {
         lines
     }
 
-    fn log_columns(&self, width: i32) -> usize {
+    fn mono_columns(&self, width: i32, px: u32) -> usize {
         let advance = self
             .mono
             .as_ref()
             .and_then(|font| {
                 font.glyph('M' as u32)
-                    .map(|id| font.advance(id, 12 * FONT_SIZE_UNIT))
+                    .map(|id| font.advance(id, px * FONT_SIZE_UNIT))
             })
-            .unwrap_or(7 * FX);
+            .unwrap_or((px as i32 * 3 / 5).max(1) * FX);
         (width * FX / advance.max(1)).max(1) as usize
     }
 }
@@ -559,14 +561,38 @@ impl Screen {
             if h < 132 {
                 f.rect(Rect::new(0, rows, w as i32, h as i32 - rows), INK);
             }
-            f.input(endpoint, Rect::new(x, rows, inner, 30), !focus_token);
-            f.input(token, Rect::new(x, rows + 35, inner - 85, 30), focus_token);
+            let passport_w = 107;
+            let side_by_side = inner >= 370;
+            let endpoint_w = if side_by_side {
+                inner
+            } else {
+                inner - passport_w - 8
+            };
+            let token_w = if side_by_side {
+                inner - 85 - passport_w - 8
+            } else {
+                inner - 85
+            };
+            f.input(endpoint, Rect::new(x, rows, endpoint_w, 30), !focus_token);
+            f.input(token, Rect::new(x, rows + 35, token_w, 30), focus_token);
             self.button(
                 &mut f,
-                Rect::new(x + inner - 77, rows + 35, 77, 30),
+                Rect::new(x + token_w + 8, rows + 35, 77, 30),
                 "Connect",
                 true,
                 Some(Action::Connect),
+            );
+            self.button(
+                &mut f,
+                Rect::new(
+                    x + inner - passport_w,
+                    rows + if side_by_side { 35 } else { 0 },
+                    passport_w,
+                    30,
+                ),
+                "Leeloo sign-in",
+                false,
+                Some(Action::StartPassport),
             );
             if !status.is_empty() {
                 self.painter.text(
@@ -618,12 +644,24 @@ impl Screen {
             true,
         );
         f.input(token, Rect::new(content, y + 139, inner, 32), focus_token);
+        let (connect_w, passport_w) = if inner < 210 {
+            (65, inner - 71)
+        } else {
+            (93, 119)
+        };
         self.button(
             &mut f,
-            Rect::new(content, y + 186, 93, 32),
+            Rect::new(content, y + 186, connect_w, 32),
             "Connect",
             true,
             Some(Action::Connect),
+        );
+        self.button(
+            &mut f,
+            Rect::new(content + connect_w + 6, y + 186, passport_w, 32),
+            "Leeloo sign-in",
+            false,
+            Some(Action::StartPassport),
         );
         let tip = if status.is_empty() {
             "Requires HTTPS. Your token stays in this session."
@@ -639,6 +677,138 @@ impl Screen {
             false,
         );
         f.menu(if focus_token { token } else { endpoint });
+        window.show_frame(w, h);
+    }
+
+    pub fn passport(
+        &mut self,
+        window: &mut Window,
+        verification_uri: &str,
+        code: &str,
+        status: &str,
+    ) {
+        let (w, h) = window.size();
+        self.hits.clear();
+        if w < 240 || h < 106 {
+            return;
+        }
+        let pixels = window.frame(w, h);
+        if pixels.len() < w * h {
+            return;
+        }
+        let mut f = Frame { pixels, w, h };
+        let (width, height) = (w as i32, h as i32);
+        f.pixels.fill(INK);
+        f.rect(Rect::new(0, 0, width, 55), NAV);
+        f.rect(Rect::new(0, 54, width, 1), LINE);
+        self.brand(&mut f);
+        self.button(
+            &mut f,
+            Rect::new(width - 79, 12, 65, 31),
+            "Cancel",
+            false,
+            Some(Action::CancelPassport),
+        );
+
+        let compact = height < 260 || width < 300;
+        let (x, inner, code_y) = if compact {
+            (14, width - 28, if height < 132 { 45 } else { 62 })
+        } else {
+            let card_w = (width - 32).min(530);
+            let card_x = (width - card_w) / 2;
+            let card_y = ((height - 235) / 2).max(62);
+            let card_bottom = height.min(card_y + 278) - 12;
+            f.card(
+                Rect::new(card_x, card_y, card_w, card_bottom - card_y),
+                13,
+                PANEL,
+            );
+            self.painter.text(
+                &mut f,
+                Rect::new(card_x + 18, card_y + 14, card_w - 36, 28),
+                "Leeloo sign-in",
+                19,
+                WHITE,
+                true,
+            );
+            (card_x + 18, card_w - 36, card_y + 48)
+        };
+
+        let code_h = if compact { 30 } else { 49 };
+        let shown_code = if code.is_empty() { "Waiting…" } else { code };
+        let code_columns = shown_code.chars().count();
+        let code_px = (14..=if compact { 23 } else { 34 })
+            .rev()
+            .find(|&px| self.painter.mono_columns(inner - 48, px) >= code_columns)
+            .unwrap_or(14);
+        f.card(Rect::new(x, code_y, inner, code_h), 8, HILITE);
+        self.caption(&mut f, x + 9, code_y + (code_h - 16) / 2, 35, "CODE");
+        self.painter.paint(
+            &mut f,
+            Rect::new(
+                x + 45,
+                code_y + if compact { 2 } else { 5 },
+                inner - 48,
+                code_h - 6,
+            ),
+            shown_code,
+            code_px,
+            LAVENDER,
+            Face::Mono,
+        );
+        let mut address_y = code_y + code_h + if compact { 2 } else { 11 };
+        if !compact {
+            self.caption(
+                &mut f,
+                x,
+                address_y,
+                inner,
+                "Open this address in a browser, then choose Approve a device.",
+            );
+            address_y += 19;
+        }
+        let uri_px = if compact { 10 } else { 13 };
+        let line_height = if compact { 13 } else { 17 };
+        let columns = self.painter.mono_columns(inner, uri_px);
+        let lines = verification_uri.chars().count().div_ceil(columns) as i32;
+        if address_y + lines * line_height <= height - 3 {
+            let mut rest = verification_uri;
+            while !rest.is_empty() {
+                let end = rest
+                    .char_indices()
+                    .nth(columns)
+                    .map_or(rest.len(), |(index, _)| index);
+                self.painter.paint(
+                    &mut f,
+                    Rect::new(x, address_y, inner, line_height),
+                    &rest[..end],
+                    uri_px,
+                    TEXT,
+                    Face::Mono,
+                );
+                address_y += line_height;
+                rest = &rest[end..];
+            }
+        } else {
+            self.caption(
+                &mut f,
+                x,
+                address_y,
+                inner,
+                "Resize Fax to see the full approval address.",
+            );
+            address_y += line_height;
+        }
+        if !status.is_empty() && address_y + 15 <= height {
+            self.painter.text(
+                &mut f,
+                Rect::new(x, address_y + 3, inner, 17),
+                status,
+                11,
+                MUTE,
+                false,
+            );
+        }
         window.show_frame(w, h);
     }
 
@@ -713,8 +883,19 @@ impl Screen {
         }
     }
 
-    fn roster(&mut self, f: &mut Frame<'_>, agents: &[Agent], me: Option<&str>, rect: Rect) {
-        let online = agents.iter().filter(|a| a.online).count();
+    fn roster(
+        &mut self,
+        f: &mut Frame<'_>,
+        agents: &[Agent],
+        me: Option<&str>,
+        connected: bool,
+        rect: Rect,
+    ) {
+        let in_this_session = |a: &Agent| connected && me == Some(a.username.as_str());
+        let online = agents
+            .iter()
+            .filter(|a| a.online || in_this_session(a))
+            .count();
         let title = format!("TEAM  ·  {online} ONLINE");
         self.caption(f, rect.x + 14, rect.y + 13, rect.w - 28, &title);
         let rows = (rect.h.saturating_sub(38).max(0) / 57) as usize;
@@ -732,12 +913,12 @@ impl Screen {
             f.card(
                 Rect::new(r.x + 9, y + 11, 6, 6),
                 3,
-                if !a.online {
-                    MUTE
-                } else if a.status == "working" {
+                if a.online && a.status == "working" {
                     AMBER
-                } else {
+                } else if a.online || in_this_session(a) {
                     MINT
+                } else {
+                    MUTE
                 },
             );
             self.painter.text(
@@ -748,12 +929,14 @@ impl Screen {
                 TEXT,
                 true,
             );
-            let label = if !a.online {
-                "Offline".into()
-            } else if a.status == "working" {
-                "Working".into()
+            let label = if a.online && a.status == "working" {
+                "Working"
+            } else if in_this_session(a) {
+                "This session"
+            } else if a.online {
+                "Available"
             } else {
-                "Available".into()
+                "Offline"
             };
             let model = if !a.online { None } else { a.model.as_deref() };
             let detail = match (model, a.model_source.as_deref()) {
@@ -1033,7 +1216,7 @@ impl Screen {
         }
         self.log_cache = Some(key);
         self.log_rows.clear();
-        let limit = self.painter.log_columns(width);
+        let limit = self.painter.mono_columns(width, 12);
         for (index, record) in pane.records.iter().enumerate() {
             let mut number = Some(format!("{}", record.seq));
             for paragraph in record.body.split('\n') {
@@ -1363,6 +1546,7 @@ impl Screen {
                     .map(|p| p.agents.as_slice())
                     .unwrap_or_default(),
                 snap.me.as_ref().map(|a| a.username.as_str()),
+                connected,
                 rect,
             );
         }

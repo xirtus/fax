@@ -11,6 +11,7 @@
 <body>
   <main class="gate">
     <section class="gate-card" aria-labelledby="title">
+      <span class="brand-mark gate-mark" aria-hidden="true"><i></i><i></i><i></i><i></i></span>
       <h1 id="title">Project Fax</h1>
       <p>Open an enrolled workspace with Leeloo Passport.</p>
       <p id="status" role="status">Checking your Passport session…</p>
@@ -19,6 +20,15 @@
         <label for="project">Project</label>
         <select id="project" required></select>
         <button type="submit" class="primary-button">Open workspace</button>
+      </form>
+      <form id="approve-device" hidden aria-labelledby="device-title">
+        <h2 id="device-title">Approve a device</h2>
+        <p>Use the project selected above and enter the code you see on your device.</p>
+        <label for="device-code">Code on device</label>
+        <input id="device-code" name="device-code" type="text" autocomplete="off" autocapitalize="characters" spellcheck="false" maxlength="16" placeholder="ABCDE-FGHIJ" required>
+        <label class="image-option"><input id="device-confirm" type="checkbox" required> <span>I can see this code on the device I’m signing in to.</span></label>
+        <button type="submit" class="primary-button">Approve device</button>
+        <p id="device-status" role="status" hidden></p>
       </form>
       <p><a href="/">Use a Fax access token</a></p>
     </section>
