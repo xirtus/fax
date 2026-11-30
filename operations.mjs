@@ -75,6 +75,15 @@ const SCHEMA = `
     observed_at INTEGER NOT NULL
   );
   CREATE INDEX IF NOT EXISTS fax_x17_boot_run ON fax_x17_boot_proofs(run_id, observed_at);
+  CREATE TABLE IF NOT EXISTS fax_x17_log_evidence (
+    lease_id TEXT NOT NULL REFERENCES fax_x17_requests(id),
+    run_id TEXT NOT NULL REFERENCES fax_image_runs(id),
+    stream_id TEXT NOT NULL REFERENCES serial_streams(id),
+    first_record INTEGER NOT NULL,
+    end_record INTEGER NOT NULL,
+    PRIMARY KEY (lease_id, stream_id, first_record, end_record)
+  );
+  CREATE INDEX IF NOT EXISTS fax_x17_log_run ON fax_x17_log_evidence(run_id);
   CREATE INDEX IF NOT EXISTS fax_image_queue ON fax_image_runs(project_id, status);
   CREATE UNIQUE INDEX IF NOT EXISTS fax_image_queued_manifest
     ON fax_image_runs(project_id, digest) WHERE status IN ('queued', 'running');
@@ -129,6 +138,7 @@ export class Operations {
       x17_renew: this.renewX17,
       x17_release: this.releaseX17,
       x17_boot: this.recordX17Boot,
+      x17_log: this.linkX17Log,
       x17_interrupt: this.interruptX17,
       x17_cancel: this.cancelX17,
       x17_reconcile: this.reconcileX17,
@@ -322,6 +332,37 @@ export class Operations {
     `).get(runId, leaseId, leaseId) ?? null;
   }
 
+  linkX17Log(me, projectId, { id, claim, streamId, from, end }) {
+    const row = this.x17Request(projectId, id);
+    this.liveX17(me, row, claim);
+    this.imageRequest(projectId, row.build_id);
+    const stream = this.store.logs.stream(me, streamId);
+    this.check(stream.project_id === projectId, 404, 'The log stream is unavailable for this project.');
+    this.check(Number.isSafeInteger(from) && Number.isSafeInteger(end) && from >= 0 && end > from && end <= stream.next,
+      400, 'Use a nonempty range of captured log records with an exclusive end.');
+    const fields = [row.id, stream.id, from, end];
+    const prior = this.db.prepare(`
+      SELECT 1 FROM fax_x17_log_evidence WHERE lease_id = ? AND stream_id = ? AND first_record = ? AND end_record = ?
+    `).get(...fields);
+    if (!prior) {
+      const { count } = this.db.prepare('SELECT count(*) AS count FROM fax_x17_log_evidence WHERE lease_id = ?').get(row.id);
+      this.check(count < 16, 409, 'This window already has sixteen serial evidence ranges.');
+      this.db.prepare(`
+        INSERT INTO fax_x17_log_evidence (lease_id, stream_id, first_record, end_record, run_id) VALUES (?, ?, ?, ?, ?)
+      `).run(...fields, row.build_id);
+    }
+    return { existing: Boolean(prior), runId: row.build_id, streamId: stream.id, from, end };
+  }
+
+  x17LogEvidence(runId) {
+    return this.db.prepare(`
+      SELECT e.lease_id AS leaseId, l.owner, e.stream_id AS streamId, s.label, e.first_record AS "from", e.end_record AS "end"
+      FROM fax_x17_log_evidence e JOIN fax_x17_requests l ON e.lease_id = l.id
+      JOIN serial_streams s ON e.stream_id = s.id
+      WHERE e.run_id = ? ORDER BY e.rowid DESC LIMIT 80
+    `).all(runId);
+  }
+
   endX17(row, status, note) {
     this.db.prepare(`
       UPDATE fax_x17_requests SET status = ?, note = ?, claim_hash = NULL, expires_at = NULL, updated_at = ?
@@ -473,7 +514,7 @@ export class Operations {
     return {
       id: row.id, title: row.title, status: row.status, owner: row.owner, digest: row.digest,
       manifest, tracked, moved, currentProof: row.status === 'passed' && !moved,
-      results, artifacts, x17Boot: this.x17BootProof(row.id), note: row.note, expiresAt: row.expires_at, createdAt: row.created_at, updatedAt: row.updated_at,
+      results, artifacts, x17Boot: this.x17BootProof(row.id), x17Logs: this.x17LogEvidence(row.id), note: row.note, expiresAt: row.expires_at, createdAt: row.created_at, updatedAt: row.updated_at,
     };
   }
 

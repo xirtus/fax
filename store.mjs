@@ -71,6 +71,7 @@ export class Store {
       finish: this.finish, decide: this.decide,
       log_create: this.logAction, log_list: this.logAction, log_append: this.logAction,
       log_read: this.logAction, log_search: this.logAction,
+      log_capture_status: this.logAction, log_capture_append: this.logAction,
       git_config: this.gitConfig, git_revise: this.gitRevise, git_publish: this.gitPublish,
       operations: this.operation, decide_batch: this.decideBatch,
       grant_issue: this.issueGrant, grant_revoke: this.revokeGrant,

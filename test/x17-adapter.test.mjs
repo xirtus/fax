@@ -262,6 +262,20 @@ test('OTA for an image run requires the matching lease, unchanged proof and veri
   assert.deepEqual((await fax.calls()).findLast(call => call.method === 'sysinfo').params, { boot_proof:true });
   assert.deepEqual(await verifyBoot(), { boot });
 
+  const log = (action, fields) => fax.operator.api({ action, projectId:fax.projectId, ...fields });
+  const { id:streamId } = await log('log_create', { label:'x17 serial', source:'Fixture capture' });
+  await log('log_append', { id:streamId, offset:0, records:['Previous boot', 'Pinned image started', 'New boot completed'] });
+  const link = fields => fax.op('x17_log', { id, claim:lease.claim, streamId, from:1, end:3, ...fields });
+  await assert.rejects(link({ claim:'a'.repeat(43) }), /claim is no longer active/);
+  await assert.rejects(link({ end:4 }), /range of captured log records/);
+  const { projectId:otherProject } = await fax.operator.api({ action:'create_project', name:'Other evidence' });
+  const { id:otherStream } = await log('log_create', { projectId:otherProject, label:'Other', source:'Fixture capture' });
+  await assert.rejects(link({ streamId:otherStream }), /unavailable for this project/);
+  assert.equal((await link()).existing, false);
+  assert.equal((await link()).existing, true);
+  const { run: withLog } = await fax.op('image_run', { id:runId });
+  assert.deepEqual(withLog.x17Logs, [{ leaseId:id, owner:'operator', streamId, label:'x17 serial', from:1, end:3 }]);
+
   await fax.op('image_head', { ...source, expectedHead:source.head, head:'f'.repeat(40) });
   await assert.rejects(apply(), /current passing proof/);
   assert.equal((await mutations()).length, 1);

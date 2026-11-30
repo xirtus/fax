@@ -22,6 +22,12 @@ export class SerialLogs {
         body TEXT NOT NULL,
         PRIMARY KEY (stream_id, seq)
       );
+      CREATE TABLE IF NOT EXISTS serial_file_cursors (
+        stream_id TEXT PRIMARY KEY REFERENCES serial_streams(id),
+        file_id TEXT NOT NULL,
+        next_byte INTEGER NOT NULL,
+        anchor TEXT NOT NULL
+      );
       CREATE VIRTUAL TABLE IF NOT EXISTS serial_search USING fts5(
         body, content = 'serial_records', content_rowid = 'rowid'
       );
@@ -55,6 +61,8 @@ export class SerialLogs {
       case 'log_create': return this.create(me, request);
       case 'log_list': return this.list(me, request);
       case 'log_append': return this.append(me, request);
+      case 'log_capture_status': return this.captureStatus(me, request);
+      case 'log_capture_append': return this.captureAppend(me, request);
       case 'log_read': return this.read(me, request);
       case 'log_search': return this.search(me, request);
       default: throw new this.RequestError(400, 'Unknown log action.');
@@ -81,6 +89,43 @@ export class SerialLogs {
 
   append(me, { id, offset, records }) {
     const stream = this.stream(me, id, true);
+    this.require(!this.captureCursor(id), 409, 'This stream is bound to a serial capture file.');
+    return this.appendRecords(stream, offset, records);
+  }
+
+  captureCursor(id) {
+    return this.db.prepare('SELECT file_id AS fileId, next_byte AS nextByte, anchor FROM serial_file_cursors WHERE stream_id = ?').get(id);
+  }
+
+  captureStatus(me, { id }) {
+    return this.captureState(this.stream(me, id, true));
+  }
+
+  captureState(stream) {
+    const cursor = this.captureCursor(stream.id);
+    this.require(cursor || stream.next === 0, 409, 'Start an empty log stream for this serial capture.');
+    return { next: stream.next, ...(cursor ?? { fileId: null, nextByte: 0, anchor: null }) };
+  }
+
+  captureAppend(me, { id, fileId, offset, nextByte, anchor, priorAnchor, records }) {
+    const stream = this.stream(me, id, true);
+    const cursor = this.captureState(stream);
+    const sha = value => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
+    this.require(sha(fileId) && sha(anchor) && Number.isSafeInteger(offset) && offset >= 0 &&
+      Number.isSafeInteger(nextByte) && nextByte > offset && nextByte - offset <= 65_536,
+      400, 'Provide a valid capture identity, byte range and anchor.');
+    this.require((cursor.fileId ?? fileId) === fileId && cursor.nextByte === offset && cursor.anchor === priorAnchor,
+      409, 'The capture file or its committed byte offset changed.');
+    const { next } = this.appendRecords(stream, cursor.next, records);
+    this.db.prepare(`
+      INSERT INTO serial_file_cursors VALUES (?, ?, ?, ?)
+      ON CONFLICT(stream_id) DO UPDATE SET next_byte = excluded.next_byte, anchor = excluded.anchor
+    `).run(id, fileId, nextByte, anchor);
+    return { fileId, nextByte, anchor, next };
+  }
+
+  appendRecords(stream, offset, records) {
+    const { id } = stream;
     this.require(Number.isSafeInteger(offset) && offset >= 0 && Array.isArray(records)
       && records.length >= 1 && records.length <= 200 && offset <= Number.MAX_SAFE_INTEGER - records.length,
     400, 'Provide a valid offset and one to 200 log records.');

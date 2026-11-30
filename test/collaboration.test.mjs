@@ -2,11 +2,13 @@ import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { once } from 'node:events';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { appendFile, mkdtemp, rename, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import test from 'node:test';
+import { faxClient } from '../client.mjs';
+import { followSerialFile } from '../serial-capture.mjs';
 import { createFaxServer } from '../server.mjs';
 import { Store, token } from '../store.mjs';
 
@@ -96,6 +98,52 @@ test('serial log storage retains and indexes evidence beyond a 512 KiB tail', as
   assert.equal(call({ action: 'log_read', id, from: 1001, limit: 1 }, reader).records[0].seq, 1001);
   assert.throws(() => search(outsider), { status: 404 });
   assert.throws(() => call({ action: 'log_append', id, offset: 1002, records: ['no'] }, reader), { status: 403 });
+});
+
+test('serial capture resumes the exact byte across process starts and rejects replaced evidence', async t => {
+  const { call, url, projectId, invite } = await openHub(t, { http: true });
+  const directory = await mkdtemp(join(tmpdir(), 'fax-serial-capture-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const source = invite('capture', 'device');
+  const reader = invite('reader', 'chat');
+  const client = faxClient({ FAX_URL: url, FAX_TOKEN: source });
+  const { id } = call({ action: 'log_create', projectId, label: 'x17 debug serial', source: 'Capture file' }, source);
+  const path = join(directory, 'serial.log');
+  const startup = 'startup fingerprint\r\n';
+  const payload = '😀'.repeat(2200) + ' end marker\n';
+  await writeFile(path, startup + payload + 'partial');
+  let lost = false;
+  const droppedReply = { async api(request, options) {
+    const result = await client.api(request, options);
+    if (request.action === 'log_capture_append' && !lost) {
+      lost = true;
+      throw new Error('Fixture lost the committed response.');
+    }
+    return result;
+  } };
+  const open = transport => followSerialFile(transport, id, path, { once: true });
+  const first = await open(droppedReply);
+  assert.equal(first.nextByte, Buffer.byteLength(startup + payload));
+  assert.equal(first.next, 3);
+  assert.equal(lost, true);
+  assert.deepEqual(await open(client), first);
+  await appendFile(path, ' completion\n');
+  const second = await open(client);
+  assert.equal(second.nextByte, Buffer.byteLength(startup + payload + 'partial completion\n'));
+  assert.equal(second.next, 4);
+  const { records } = call({ action: 'log_read', id }, reader);
+  assert.equal(records[0].body, 'startup fingerprint');
+  assert.equal(records[1].body + records[2].body, payload.trimEnd());
+  assert.equal(records[3].body, 'partial completion');
+  assert.equal(call({ action: 'log_search', id, query: 'startup fingerprint' }, reader).records.length, 1);
+  assert.throws(() => call({ action: 'log_capture_status', id }, reader), { status: 403 });
+  assert.throws(() => call({ action: 'log_append', id, offset: second.next, records: ['mixed transport'] }, source), { status: 409 });
+  await writeFile(path, 'x'.repeat(second.nextByte) + '\n');
+  await assert.rejects(open(client), /Committed capture bytes changed/);
+  await rename(path, path + '.old');
+  await writeFile(path, startup + payload + 'partial completion\n');
+  await assert.rejects(open(client), /capture file changed or shrank/);
+  assert.equal(call({ action: 'log_read', id }, reader).next, second.next);
 });
 
 test('only accepted exact Git heads can queue separately approved publication', async t => {
