@@ -103,20 +103,34 @@ test('presence identifies model provenance and a stale worker is interrupted', t
 
 test('authenticated HTTP writes survive reopening SQLite', async t => {
   const directory = await mkdtemp(join(tmpdir(), 'fax-store-'));
-  t.after(() => rm(directory, { recursive: true, force: true }));
   const file = join(directory, 'workspace.sqlite');
-  const { store, secret, projectId, roomId } = setup(t, { file });
+  const secret = token();
+  const store = new Store(file, secret);
   const server = createFaxServer(store);
+  t.after(async () => {
+    if (server.listening) {
+      await new Promise(resolve => {
+        server.close(resolve);
+        server.closeAllConnections();
+      });
+    }
+    store.db.close();
+    await rm(directory, { recursive: true, force: true, maxRetries: 5 });
+  });
+  const { projectId, roomId } = store.execute(store.authenticate(secret), { action: 'create_project', name: 'Persistent project' });
   server.listen(0, '127.0.0.1');
   await once(server, 'listening');
-  t.after(() => new Promise(resolve => server.close(resolve)));
   const url = `http://127.0.0.1:${server.address().port}/api`;
   const call = (payload, authorization) => fetch(url, {
     method: 'POST', headers: { 'Content-Type': 'application/json', ...(authorization && { Authorization: `Bearer ${secret}` }) },
     body: JSON.stringify(payload),
   });
-  assert.equal((await call({ action: 'state' }, false)).status, 401);
-  assert.equal((await call({ action: 'post', body: 'Saved over HTTP', roomId }, true)).status, 200);
+  const refused = await call({ action: 'state' }, false);
+  assert.equal(refused.status, 401);
+  await refused.json();
+  const posted = await call({ action: 'post', body: 'Saved over HTTP', roomId }, true);
+  assert.equal(posted.status, 200);
+  await posted.json();
   const reopened = new Store(file, secret);
   try {
     const state = reopened.execute(reopened.authenticate(secret), { action: 'state', projectId });

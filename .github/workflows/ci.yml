@@ -4,11 +4,16 @@ on:
   push:
   pull_request:
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 permissions:
   contents: read
 
 jobs:
   host:
+    timeout-minutes: 12
     strategy:
       fail-fast: false
       matrix:
@@ -24,4 +29,4 @@ jobs:
           node --check public/app.js
           node scripts/worker.mjs --help
       - name: Run the test suite
-        run: npm test
+        run: npm test -- --test-timeout=45000
