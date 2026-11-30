@@ -90,6 +90,7 @@ assert.equal(process.env.AWS_SECRET_ACCESS_KEY, undefined)
 assert.equal(process.env.SSH_AUTH_SOCK, undefined)
 assert.equal(process.env.IMAGE_FIXTURE_SIGNING_MODE, 'test-only-signed-driver')
 const input = JSON.parse(readFileSync(process.env.FAX_IMAGE_INPUT, 'utf8'))
+if (process.argv[2] === 'slow') Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 350)
 const at = cwd => execFileSync('git', ['rev-parse', 'HEAD'], { cwd, encoding: 'utf8' }).trim()
 assert.equal(realpathSync(process.cwd()), realpathSync(input.baseWorktree))
 assert.equal(input.baseHead, at(input.baseWorktree))
@@ -209,4 +210,27 @@ globalThis.fetch = async (input, options) => {
   assert.equal(alternateResult.status, 'passed')
   assert.equal(alternateResult.manifest.baseHead, head)
   assert.deepEqual(alternateResult.manifest.baseSource, alternate)
+
+  const interruption = join(root, 'interrupt-renewal.cjs')
+  const renewLog = join(root, 'renewal-attempts.log')
+  await writeFile(interruption, `
+const { appendFileSync } = require('node:fs')
+const originalFetch = globalThis.fetch
+const originalInterval = globalThis.setInterval
+globalThis.setInterval = (fn, ms, ...args) => originalInterval(fn, ms === 20000 ? 50 : ms, ...args)
+let renewed = 0
+globalThis.fetch = async (url, options) => {
+  const request = typeof options?.body === 'string' && JSON.parse(options.body)
+  if (request?.op !== 'image_renew') return originalFetch(url, options)
+  renewed += 1
+  appendFileSync(${JSON.stringify(renewLog)}, renewed + '\\n')
+  if (renewed === 2) throw new TypeError('fixture connection refused')
+  if (renewed === 3) return Response.json({ error: 'fixture gateway offline' }, { status: 503 })
+  return originalFetch(url, options)
+}
+`)
+  const recovery = await enqueue()
+  await run('slow', { runtimeArgs: ['--import', pathToFileURL(interruption).href] })
+  assert.deepEqual((await readFile(renewLog, 'utf8')).trim().split('\n').slice(0, 4), ['1', '2', '3', '4'])
+  assert.equal((await view(recovery.id)).status, 'passed')
 })

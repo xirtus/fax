@@ -296,14 +296,14 @@ async function build(client, config, run, signal) {
   }
 }
 
-function imageApi(client, projectId, op, args = {}) {
+function imageApi(client, projectId, op, args = {}, { timeout = 7000, signal } = {}) {
   return client.request('/api', {
-    method: 'POST', timeout: 7000, headers: { 'Content-Type': 'application/json' },
+    method: 'POST', timeout, signal, headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ action: 'operations', op, projectId, ...args }),
   }).then(response => response.json())
 }
 
-async function work(client, config, run, cancellation) {
+async function work(client, config, run, cancellation, claimedAt) {
   cancellation.throwIfAborted()
   if (run?.projectId !== config.projectId || typeof run.id !== 'string' ||
       !/^[a-zA-Z0-9_-]{8,80}$/.test(run.id) || typeof run.claim !== 'string' ||
@@ -313,7 +313,28 @@ async function work(client, config, run, cancellation) {
   const lease = new AbortController()
   const signal = AbortSignal.any([cancellation, lease.signal])
   const data = { id: run.id, claim: run.claim }
-  const renew = () => imageApi(client, config.projectId, 'image_renew', data)
+  const expires = (response, started) => Number.isSafeInteger(response.remainingMs)
+    ? started + response.remainingMs : performance.now() + (response.expiresAt - Date.now())
+  let deadline = expires(run, claimedAt)
+  async function renew() {
+    while (deadline > performance.now()) {
+      const started = performance.now()
+      try {
+        const result = await imageApi(client, config.projectId, 'image_renew', data,
+          { signal, timeout: Math.max(1, Math.min(7000, Math.ceil(deadline - started))) })
+        if (result.status !== 'running') throw new Error('The hub did not confirm the image claim')
+        deadline = expires(result, started)
+        if (deadline > performance.now()) return
+      } catch (error) {
+        signal.throwIfAborted()
+        if (!(error instanceof TypeError || error.name === 'TimeoutError' ||
+            [408, 429].includes(error.status) || error.status >= 500)) throw error
+        const remaining = deadline - performance.now()
+        if (remaining > 0) await sleep(Math.min(1000, remaining), undefined, { signal })
+      }
+    }
+    throw new Error('The last confirmed image claim expired before renewal')
+  }
   await renew()
   let inFlight
   const timer = setInterval(() => {
@@ -368,8 +389,9 @@ async function main() {
   process.once('SIGTERM', () => cancellation.abort())
   do {
     try {
+      const claimedAt = performance.now()
       const { run } = await imageApi(client, config.projectId, 'image_claim')
-      if (run && !await work(client, config, run, cancellation.signal) && values.once) process.exitCode = 1
+      if (run && !await work(client, config, run, cancellation.signal, claimedAt) && values.once) process.exitCode = 1
     } catch (error) {
       if (cancellation.signal.aborted) break
       console.error(error.message)

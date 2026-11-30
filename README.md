@@ -166,6 +166,8 @@ To make the receipt, build log, and unsigned image available to the project, set
 
 The worker allows three hours by default when `sexosOutputRoot` is set and 30 minutes otherwise. A cold SexOS build on an emulated x86-64 runner can exceed 30 minutes. Set `timeoutMs` explicitly for a build that needs a different limit, up to four hours.
 
+The image worker retries temporary hub failures while its last confirmed lease is still valid. An expired or rejected lease stops the worker from settling the build.
+
 On the release host, use `node fax-sign-image.mjs PROJECT RUN VERSION /absolute/new-release-dir` to prepare a Tether-compatible signed directory from a current passing run with a verified boot image. Configure absolute local paths in `FAX_RELEASE_SIGNER`, `FAX_RELEASE_KEY`, and `FAX_RELEASE_PUBLIC_KEY`. Choose the release version explicitly. The command validates the receipt and image bytes, uses the SexOS release tool to sign and verify, and checks whether source heads moved before making the output available. It saves `fax-release.json` for local provenance. Run this step on the release host with its keys kept outside the source checkout. It prepares files for the existing Tether approval workflow.
 
 For x17 validation, request the device window with the image run ID in its `buildId` field. The lease holder can then use `node fax-x17.mjs PROJECT LEASE ota_run RUN RELEASE_DIR` on the Tether host. Fax stages and hashes the package against the run’s attached image, checks that the pinned proof is current, and hands the package to Tether for signed OTA verification.

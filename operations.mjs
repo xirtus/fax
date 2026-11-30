@@ -589,7 +589,8 @@ export class Operations {
     this.db.prepare(`
       UPDATE fax_image_runs SET status = 'running', owner = ?, claim_hash = ?, expires_at = ?, updated_at = ? WHERE id = ?
     `).run(me.username, digestOf(claim), expiresAt, now, run.id);
-    return { run: { id: run.id, projectId, title: run.title, manifest: JSON.parse(run.manifest), digest: run.digest, expiresAt, claim } };
+    return { run: { id: run.id, projectId, title: run.title, manifest: JSON.parse(run.manifest), digest: run.digest,
+      expiresAt, remainingMs: IMAGE_TTL, claim } };
   }
 
   getImageRun(_me, projectId, { id }) {
@@ -617,7 +618,7 @@ export class Operations {
     const now = this.now();
     const expiresAt = now + IMAGE_TTL;
     this.db.prepare('UPDATE fax_image_runs SET expires_at = ?, updated_at = ? WHERE id = ?').run(expiresAt, now, row.id);
-    return { status: 'running', expiresAt };
+    return { status: 'running', expiresAt, remainingMs: IMAGE_TTL };
   }
 
   imageResults(manifest, results) {
