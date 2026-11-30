@@ -3,11 +3,11 @@ use alloc::{format, string::String, vec::Vec};
 use sex_app::{RichTextInput, TextFieldPalette, TextFieldRect, Window};
 use sex_font::{
     raster::{scratch_len, FX},
-    Font, GEIST_SANS, GEIST_SANS_SEMIBOLD,
+    Font, GEIST_MONO, GEIST_SANS, GEIST_SANS_SEMIBOLD,
 };
 use sex_theme::candy_ui::{fill_rounded_rect, CandyPalette};
 
-use crate::api::{Agent, Room, Snapshot};
+use crate::api::{Agent, LogRecord, LogStream, Room, Snapshot};
 
 const INK: u32 = 0x10101b;
 const NAV: u32 = 0x151524;
@@ -23,6 +23,9 @@ const MUTE: u32 = 0xa9a3bd;
 const MINT: u32 = 0x81e5bd;
 const AMBER: u32 = 0xffcd8d;
 const BODY_ROW: i32 = 21;
+// The font API takes sizes in 1/64 px and returns positions in 1/256 px.
+const FONT_SIZE_UNIT: u32 = 64;
+const LOG_ROW: i32 = 18;
 
 #[derive(Clone)]
 pub enum Action {
@@ -35,6 +38,25 @@ pub enum Action {
     Dm(String),
     Thread { anchor: String, title: String },
     Team,
+    Logs,
+    CloseLogs,
+    LogStream(String),
+    LogPrevious,
+    LogNext,
+    LogLatest,
+    LogSearch,
+}
+
+pub struct LogPane<'a> {
+    pub streams: &'a [LogStream],
+    pub selected: Option<&'a str>,
+    pub records: &'a [LogRecord],
+    pub query: &'a mut RichTextInput,
+    pub phrase: &'a str,
+    pub status: &'a str,
+    pub busy: bool,
+    pub can_previous: bool,
+    pub can_next: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -128,8 +150,15 @@ fn input_palette() -> TextFieldPalette {
 struct Painter {
     normal: Option<Font<'static>>,
     title: Option<Font<'static>>,
+    mono: Option<Font<'static>>,
     raster: Vec<i32>,
     mask: Vec<u8>,
+}
+
+enum Face {
+    Normal,
+    Title,
+    Mono,
 }
 
 impl Painter {
@@ -137,20 +166,33 @@ impl Painter {
         Self {
             normal: Font::new(GEIST_SANS),
             title: Font::new(GEIST_SANS_SEMIBOLD),
+            mono: Font::new(GEIST_MONO),
             raster: Vec::new(),
             mask: Vec::new(),
         }
     }
 
     fn text(&mut self, f: &mut Frame<'_>, r: Rect, text: &str, px: u32, color: u32, strong: bool) {
-        let Some(font) = (if strong {
-            self.title.as_ref()
-        } else {
-            self.normal.as_ref()
-        }) else {
+        self.paint(
+            f,
+            r,
+            text,
+            px,
+            color,
+            if strong { Face::Title } else { Face::Normal },
+        );
+    }
+
+    fn paint(&mut self, f: &mut Frame<'_>, r: Rect, text: &str, px: u32, color: u32, face: Face) {
+        let font = match face {
+            Face::Normal => self.normal.as_ref(),
+            Face::Title => self.title.as_ref(),
+            Face::Mono => self.mono.as_ref().or(self.normal.as_ref()),
+        };
+        let Some(font) = font else {
             return;
         };
-        let size = px * FX as u32;
+        let size = px * FONT_SIZE_UNIT;
         let asc = font.ascender(size);
         let glyph_height = ((asc - font.descender(size)) / FX + 4).clamp(12, 64) as usize;
         let mut pen = r.x * FX;
@@ -212,7 +254,10 @@ impl Painter {
                 let advance = self
                     .normal
                     .as_ref()
-                    .and_then(|f| f.glyph(ch as u32).map(|id| f.advance(id, 14 * FX as u32)))
+                    .and_then(|f| {
+                        f.glyph(ch as u32)
+                            .map(|id| f.advance(id, 14 * FONT_SIZE_UNIT))
+                    })
                     .unwrap_or(7 * FX);
                 if ch.is_whitespace() {
                     break_at = Some(i);
@@ -227,7 +272,8 @@ impl Painter {
                             self.normal
                                 .as_ref()
                                 .and_then(|f| {
-                                    f.glyph(ch as u32).map(|id| f.advance(id, 14 * FX as u32))
+                                    f.glyph(ch as u32)
+                                        .map(|id| f.advance(id, 14 * FONT_SIZE_UNIT))
                                 })
                                 .unwrap_or(7 * FX)
                         })
@@ -239,6 +285,18 @@ impl Painter {
             lines.push(String::from(paragraph[start..].trim_end()));
         }
         lines
+    }
+
+    fn log_columns(&self, width: i32) -> usize {
+        let advance = self
+            .mono
+            .as_ref()
+            .and_then(|font| {
+                font.glyph('M' as u32)
+                    .map(|id| font.advance(id, 12 * FONT_SIZE_UNIT))
+            })
+            .unwrap_or(7 * FX);
+        (width * FX / advance.max(1)).max(1) as usize
     }
 }
 
@@ -265,6 +323,22 @@ struct SidebarRow {
     active: bool,
 }
 
+struct SerialRow {
+    number: Option<String>,
+    body: String,
+    band: bool,
+}
+
+#[derive(PartialEq, Eq)]
+struct SerialPageKey {
+    width: i32,
+    stream: Option<String>,
+    phrase: String,
+    records: usize,
+    first: Option<u64>,
+    last: Option<u64>,
+}
+
 pub struct Screen {
     painter: Painter,
     hits: Vec<(Rect, Action)>,
@@ -279,6 +353,14 @@ pub struct Screen {
     nav_rect: Rect,
     roster_rect: Option<Rect>,
     team_panel: bool,
+    log_rows: Vec<SerialRow>,
+    log_cache: Option<SerialPageKey>,
+    log_offset: usize,
+    log_limit: usize,
+    log_rect: Rect,
+    stream_offset: usize,
+    stream_limit: usize,
+    stream_rect: Option<Rect>,
 }
 
 impl Screen {
@@ -297,6 +379,14 @@ impl Screen {
             nav_rect: Rect::new(0, 0, 0, 0),
             roster_rect: None,
             team_panel: false,
+            log_rows: Vec::new(),
+            log_cache: None,
+            log_offset: 0,
+            log_limit: 0,
+            log_rect: Rect::new(0, 0, 0, 0),
+            stream_offset: 0,
+            stream_limit: 0,
+            stream_rect: None,
         }
     }
 
@@ -306,6 +396,9 @@ impl Screen {
         self.offset = 0;
         self.nav_offset = 0;
         self.roster_offset = 0;
+        self.reset_log_scroll();
+        self.log_rows.clear();
+        self.stream_offset = 0;
     }
 
     pub fn hit(&self, x: i32, y: i32) -> Option<Action> {
@@ -349,6 +442,34 @@ impl Screen {
         }
     }
 
+    pub fn reset_log_scroll(&mut self) {
+        self.log_offset = 0;
+        self.log_cache = None;
+    }
+
+    pub fn show_log_tail(&mut self) {
+        // The next frame clamps this to its visible-line limit after wrapping.
+        self.log_offset = usize::MAX;
+    }
+
+    pub fn log_scroll(&mut self, steps: i32) -> bool {
+        Self::move_offset(&mut self.log_offset, self.log_limit, steps)
+    }
+
+    pub fn log_scroll_at(&mut self, x: i32, y: i32, steps: i32) -> bool {
+        if self.stream_rect.is_some_and(|r| r.contains(x, y)) {
+            Self::move_offset(
+                &mut self.stream_offset,
+                self.stream_limit,
+                steps.saturating_neg(),
+            )
+        } else if self.log_rect.contains(x, y) {
+            self.log_scroll(steps.saturating_mul(-3))
+        } else {
+            false
+        }
+    }
+
     pub fn navigate(&mut self, action: Action) {
         if matches!(action, Action::Team) {
             self.team_panel = !self.team_panel;
@@ -377,10 +498,10 @@ impl Screen {
             Rect::new(r.x + 11, r.y + (r.h - 16) / 2, r.w - 18, 20),
             label,
             12,
-            if primary && action.is_some() {
-                INK
-            } else {
-                MUTE
+            match (primary, action.is_some()) {
+                (true, true) => INK,
+                (false, true) => TEXT,
+                (_, false) => MUTE,
             },
             true,
         );
@@ -417,7 +538,8 @@ impl Screen {
         status: &str,
     ) {
         let (w, h) = window.size();
-        if w < 320 || h < 300 {
+        self.hits.clear();
+        if w < 240 || h < 106 {
             return;
         }
         let pixels = window.frame(w, h);
@@ -428,9 +550,38 @@ impl Screen {
         f.pixels.fill(INK);
         f.rect(Rect::new(0, 0, w as i32, 55), NAV);
         f.rect(Rect::new(0, 54, w as i32, 1), LINE);
-        self.hits.clear();
         self.brand(&mut f);
 
+        if h < 327 {
+            let x = 14;
+            let inner = w as i32 - 28;
+            let rows = if h < 132 { 38 } else { 56 };
+            if h < 132 {
+                f.rect(Rect::new(0, rows, w as i32, h as i32 - rows), INK);
+            }
+            f.input(endpoint, Rect::new(x, rows, inner, 30), !focus_token);
+            f.input(token, Rect::new(x, rows + 35, inner - 85, 30), focus_token);
+            self.button(
+                &mut f,
+                Rect::new(x + inner - 77, rows + 35, 77, 30),
+                "Connect",
+                true,
+                Some(Action::Connect),
+            );
+            if !status.is_empty() {
+                self.painter.text(
+                    &mut f,
+                    Rect::new(x, rows + 67, inner, 19),
+                    status,
+                    11,
+                    AMBER,
+                    false,
+                );
+            }
+            f.menu(if focus_token { token } else { endpoint });
+            window.show_frame(w, h);
+            return;
+        }
         let card_w = (w as i32 - 32).min(427);
         let x = (w as i32 - card_w) / 2;
         let y = ((h as i32 - 280) / 2).max(58);
@@ -773,6 +924,330 @@ impl Screen {
         }
     }
 
+    fn log_streams(&mut self, f: &mut Frame<'_>, pane: &LogPane<'_>, rect: Rect) {
+        self.stream_rect = Some(rect);
+        f.rect(rect, NAV);
+        f.rect(Rect::new(rect.x + rect.w - 1, rect.y, 1, rect.h), LINE);
+        self.caption(f, rect.x + 14, rect.y + 13, rect.w - 28, "CAPTURE STREAMS");
+        let visible = (rect.h.saturating_sub(39).max(0) / 49) as usize;
+        self.stream_limit = pane.streams.len().saturating_sub(visible);
+        self.stream_offset = self.stream_offset.min(self.stream_limit);
+        for (i, stream) in pane
+            .streams
+            .iter()
+            .skip(self.stream_offset)
+            .take(visible)
+            .enumerate()
+        {
+            let r = Rect::new(rect.x + 9, rect.y + 37 + i as i32 * 49, rect.w - 18, 44);
+            let active = pane.selected == Some(stream.id.as_str());
+            f.card(r, 7, if active { HILITE } else { PANEL });
+            if active {
+                f.card(Rect::new(r.x + 3, r.y + 7, 2, 29), 1, LAVENDER);
+            }
+            self.painter.text(
+                f,
+                Rect::new(r.x + 11, r.y + 5, r.w - 20, 18),
+                &stream.label,
+                13,
+                if active { LAVENDER } else { TEXT },
+                true,
+            );
+            self.painter.text(
+                f,
+                Rect::new(r.x + 11, r.y + 24, r.w - 20, 16),
+                &format!("{} · @{}", stream.source, stream.owner),
+                10,
+                MUTE,
+                false,
+            );
+            if !active && !pane.busy {
+                self.hits.push((r, Action::LogStream(stream.id.clone())));
+            }
+        }
+    }
+
+    fn compact_streams(&mut self, f: &mut Frame<'_>, pane: &LogPane<'_>, rect: Rect) {
+        self.stream_rect = None;
+        let selected = pane
+            .streams
+            .iter()
+            .position(|stream| pane.selected == Some(stream.id.as_str()));
+        let active = selected.and_then(|index| pane.streams.get(index));
+        let previous = selected
+            .and_then(|index| index.checked_sub(1))
+            .and_then(|index| pane.streams.get(index));
+        let next = selected.and_then(|index| pane.streams.get(index.saturating_add(1)));
+        let action = |stream: Option<&LogStream>| {
+            (!pane.busy)
+                .then(|| stream.map(|item| Action::LogStream(item.id.clone())))
+                .flatten()
+        };
+        let w = 30;
+        self.button(
+            f,
+            Rect::new(rect.x, rect.y, w, rect.h),
+            "‹",
+            false,
+            action(previous),
+        );
+        self.button(
+            f,
+            Rect::new(rect.x + rect.w - w, rect.y, w, rect.h),
+            "›",
+            false,
+            action(next),
+        );
+        let label = match (selected, active) {
+            (Some(index), Some(stream)) => {
+                format!("{} / {} · {}", index + 1, pane.streams.len(), stream.label)
+            }
+            _ => String::from("No capture selected"),
+        };
+        f.card(
+            Rect::new(rect.x + w + 5, rect.y, rect.w - 2 * (w + 5), rect.h),
+            7,
+            PANEL,
+        );
+        self.painter.text(
+            f,
+            Rect::new(rect.x + w + 15, rect.y + 4, rect.w - 2 * (w + 15), 18),
+            &label,
+            12,
+            LAVENDER,
+            true,
+        );
+    }
+
+    fn cache_logs(&mut self, pane: &LogPane<'_>, width: i32) {
+        let key = SerialPageKey {
+            width,
+            stream: pane.selected.map(String::from),
+            phrase: pane.phrase.into(),
+            records: pane.records.len(),
+            first: pane.records.first().map(|record| record.seq),
+            last: pane.records.last().map(|record| record.seq),
+        };
+        if self.log_cache.as_ref() == Some(&key) {
+            return;
+        }
+        self.log_cache = Some(key);
+        self.log_rows.clear();
+        let limit = self.painter.log_columns(width);
+        for (index, record) in pane.records.iter().enumerate() {
+            let mut number = Some(format!("{}", record.seq));
+            for paragraph in record.body.split('\n') {
+                let mut line = String::new();
+                let mut columns = 0;
+                for ch in paragraph.chars().filter(|&ch| ch != '\r') {
+                    let repeats = if ch == '\t' { 4 - columns % 4 } else { 1 };
+                    let shown = if ch == '\t' {
+                        ' '
+                    } else if ch.is_control() {
+                        '�'
+                    } else {
+                        ch
+                    };
+                    for _ in 0..repeats {
+                        if columns == limit {
+                            self.log_rows.push(SerialRow {
+                                number: number.take(),
+                                body: core::mem::take(&mut line),
+                                band: index % 2 == 1,
+                            });
+                            columns = 0;
+                        }
+                        line.push(shown);
+                        columns += 1;
+                    }
+                }
+                self.log_rows.push(SerialRow {
+                    number: number.take(),
+                    body: line,
+                    band: index % 2 == 1,
+                });
+            }
+        }
+    }
+
+    fn log_panel(&mut self, f: &mut Frame<'_>, pane: &LogPane<'_>, rect: Rect) {
+        self.log_rect = rect;
+        f.card(rect, 8, PANEL);
+        let last_offset = pane.records.last().map(|record| record.seq).unwrap_or(0);
+        let gutter = (format!("{last_offset}").len() as i32 * 8 + 16).max(47);
+        let body = rect.w - gutter - 20;
+        self.cache_logs(pane, body);
+        let visible = (rect.h.saturating_sub(8).max(0) / LOG_ROW) as usize;
+        self.log_limit = self.log_rows.len().saturating_sub(visible);
+        self.log_offset = self.log_offset.min(self.log_limit);
+        for (index, line) in self
+            .log_rows
+            .iter()
+            .skip(self.log_offset)
+            .take(visible)
+            .enumerate()
+        {
+            let y = rect.y + 4 + index as i32 * LOG_ROW;
+            if line.band {
+                f.rect(Rect::new(rect.x + 4, y, rect.w - 8, LOG_ROW), CARD);
+            }
+            if let Some(number) = &line.number {
+                self.painter.paint(
+                    f,
+                    Rect::new(rect.x + 10, y + 2, gutter - 10, LOG_ROW - 2),
+                    number,
+                    11,
+                    MUTE,
+                    Face::Mono,
+                );
+            }
+            self.painter.paint(
+                f,
+                Rect::new(rect.x + gutter + 6, y + 2, body, LOG_ROW - 2),
+                &line.body,
+                12,
+                TEXT,
+                Face::Mono,
+            );
+        }
+        if self.log_limit > 0 && visible > 0 {
+            let track_h = rect.h - 10;
+            let thumb_h = (track_h * visible as i32 / self.log_rows.len() as i32).max(10);
+            let thumb_y = rect.y
+                + 5
+                + ((track_h - thumb_h) as usize * self.log_offset / self.log_limit) as i32;
+            f.card(Rect::new(rect.x + rect.w - 5, thumb_y, 2, thumb_h), 1, IRIS);
+        }
+    }
+
+    pub fn logs(&mut self, window: &mut Window, project: &str, pane: LogPane<'_>) {
+        let (w, h) = window.size();
+        self.hits.clear();
+        if w < 240 || h < 108 {
+            return;
+        }
+        let pixels = window.frame(w, h);
+        if pixels.len() < w * h {
+            return;
+        }
+        let mut f = Frame { pixels, w, h };
+        let (width, height) = (w as i32, h as i32);
+        f.pixels.fill(INK);
+        f.rect(Rect::new(0, 0, width, 55), NAV);
+        f.rect(Rect::new(0, 54, width, 1), LINE);
+        self.brand(&mut f);
+        self.button(
+            &mut f,
+            Rect::new(width - 112, 12, 96, 31),
+            "Back to chat",
+            false,
+            Some(Action::CloseLogs),
+        );
+        if h < 225 {
+            self.painter.text(
+                &mut f,
+                Rect::new(16, 64, width - 32, 24),
+                "Serial logs",
+                17,
+                WHITE,
+                true,
+            );
+            self.caption(
+                &mut f,
+                16,
+                91,
+                width - 32,
+                "Enlarge this tile to browse records.",
+            );
+            window.show_frame(w, h);
+            return;
+        }
+        let rail = if width >= 560 {
+            (width / 4).clamp(155, 208)
+        } else {
+            0
+        };
+        let x = rail + 16;
+        let inner = width - x - 16;
+        let selected = pane
+            .streams
+            .iter()
+            .find(|stream| pane.selected == Some(stream.id.as_str()));
+        if rail > 0 {
+            self.log_streams(&mut f, &pane, Rect::new(0, 55, rail, height - 55));
+            self.caption(&mut f, x, 62, inner, project);
+        } else {
+            self.compact_streams(&mut f, &pane, Rect::new(x, 79, inner, 23));
+        }
+        self.painter.text(
+            &mut f,
+            Rect::new(x, if rail > 0 { 78 } else { 57 }, inner, 24),
+            "Serial logs",
+            17,
+            WHITE,
+            true,
+        );
+        f.input(pane.query, Rect::new(x, 109, inner - 77, 28), !pane.busy);
+        self.button(
+            &mut f,
+            Rect::new(x + inner - 70, 109, 70, 28),
+            "Search",
+            true,
+            (selected.is_some() && !pane.busy && !pane.query.text().trim().is_empty())
+                .then_some(Action::LogSearch),
+        );
+        let message = if !pane.status.is_empty() {
+            String::from(pane.status)
+        } else if pane.busy {
+            String::from("Loading serial logs…")
+        } else if let (Some(first), Some(last)) = (pane.records.first(), pane.records.last()) {
+            if pane.phrase.is_empty() {
+                format!(
+                    "Offsets {}–{} of {}",
+                    first.seq,
+                    last.seq,
+                    selected.map_or(0, |stream| stream.next)
+                )
+            } else {
+                format!(
+                    "Matches for “{}” · offsets {}–{}",
+                    pane.phrase, first.seq, last.seq
+                )
+            }
+        } else if selected.is_none() {
+            String::from("No capture streams available.")
+        } else if pane.phrase.is_empty() {
+            String::from("No records in this range.")
+        } else {
+            String::from("No matching records in this range.")
+        };
+        self.painter.text(
+            &mut f,
+            Rect::new(x, 140, inner, 18),
+            &message,
+            11,
+            MUTE,
+            false,
+        );
+        let footer = height - 37;
+        self.log_panel(&mut f, &pane, Rect::new(x, 158, inner, footer - 161));
+        for (offset, width, label, enabled, action) in [
+            (0, 77, "Previous", pane.can_previous, Action::LogPrevious),
+            (83, 61, "Next", pane.can_next, Action::LogNext),
+            (150, 67, "Latest", true, Action::LogLatest),
+        ] {
+            self.button(
+                &mut f,
+                Rect::new(x + offset, footer, width, 28),
+                label,
+                false,
+                (enabled && !pane.busy).then_some(action),
+            );
+        }
+        f.menu(pane.query);
+        window.show_frame(w, h);
+    }
+
     pub fn chat(
         &mut self,
         window: &mut Window,
@@ -783,7 +1258,7 @@ impl Screen {
         busy: bool,
     ) {
         let (w, h) = window.size();
-        if w < 320 || h < 225 {
+        if w < 320 || h < 135 {
             return;
         }
         let pixels = window.frame(w, h);
@@ -812,6 +1287,55 @@ impl Screen {
             Some(Action::Refresh),
         );
 
+        if h < 225 {
+            let x = 12;
+            let inner = w - 24;
+            let room = snap
+                .room
+                .as_ref()
+                .map(room_name)
+                .unwrap_or_else(|| String::from("Workspace"));
+            self.painter.text(
+                &mut f,
+                Rect::new(x, 59, inner - 66, 24),
+                &room,
+                17,
+                WHITE,
+                true,
+            );
+            self.button(
+                &mut f,
+                Rect::new(w - 67, 58, 55, 26),
+                "Logs",
+                false,
+                snap.project.as_ref().map(|_| Action::Logs),
+            );
+            let footer = h - 43;
+            self.messages(&mut f, snap, Rect::new(x, 87, inner, (footer - 89).max(0)));
+            if snap.room.is_some() {
+                f.input(composer, Rect::new(x, footer, inner - 62, 28), !busy);
+                self.button(
+                    &mut f,
+                    Rect::new(w - 66, footer, 54, 28),
+                    "Send",
+                    true,
+                    (!busy).then_some(Action::Send),
+                );
+                f.menu(composer);
+            }
+            if !status.is_empty() {
+                self.painter.text(
+                    &mut f,
+                    Rect::new(x, h - 14, inner, 13),
+                    status,
+                    10,
+                    MUTE,
+                    false,
+                );
+            }
+            window.show_frame(w as usize, h as usize);
+            return;
+        }
         let rail = (w / 4).clamp(112, 175);
         let inspector = if w >= 825 { 190 } else { 0 };
         let main = Rect::new(rail + 1, 55, w - rail - inspector - 1, h - 55);
@@ -855,9 +1379,17 @@ impl Screen {
             .as_ref()
             .map(|p| p.name.as_str())
             .unwrap_or("Project Fax");
+        let team_space = if inspector == 0 { 71 } else { 0 };
+        let can_log = snap.project.is_some();
+        let stacked = inspector == 0 && can_log && inner < 225;
+        let right_space = if stacked {
+            team_space
+        } else {
+            team_space + if can_log { 58 } else { 0 }
+        };
         self.painter.text(
             &mut f,
-            Rect::new(x, 65, inner - 85, 17),
+            Rect::new(x, 65, inner - right_space, 17),
             project,
             11,
             MUTE,
@@ -865,16 +1397,33 @@ impl Screen {
         );
         self.painter.text(
             &mut f,
-            Rect::new(x, 85, inner - 73, 26),
+            Rect::new(x, 85, inner - right_space, 26),
             &room,
             19,
             WHITE,
             true,
         );
+        if can_log {
+            self.button(
+                &mut f,
+                if stacked {
+                    Rect::new(x + inner - 63, 62, 63, 22)
+                } else {
+                    Rect::new(x + inner - team_space - 52, 71, 52, 27)
+                },
+                "Logs",
+                false,
+                Some(Action::Logs),
+            );
+        }
         if inspector == 0 {
             self.button(
                 &mut f,
-                Rect::new(x + inner - 63, 71, 63, 27),
+                if stacked {
+                    Rect::new(x + inner - 63, 87, 63, 22)
+                } else {
+                    Rect::new(x + inner - 63, 71, 63, 27)
+                },
                 if self.team_panel { "Rooms" } else { "Team" },
                 false,
                 Some(Action::Team),

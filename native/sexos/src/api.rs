@@ -67,6 +67,32 @@ pub struct Agent {
     pub model_source: Option<String>,
 }
 
+#[derive(Clone, Deserialize, PartialEq, Eq)]
+pub struct LogStream {
+    pub id: String,
+    pub label: String,
+    pub source: String,
+    pub owner: String,
+    pub next: u64,
+}
+
+#[derive(Deserialize)]
+pub struct LogRecord {
+    pub seq: u64,
+    pub body: String,
+}
+
+#[derive(Deserialize)]
+pub struct LogStreams {
+    pub streams: Vec<LogStream>,
+}
+
+#[derive(Deserialize)]
+pub struct LogRecords {
+    pub records: Vec<LogRecord>,
+    pub next: u64,
+}
+
 #[derive(Debug)]
 pub enum Failure {
     Http(u16),

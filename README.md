@@ -95,7 +95,7 @@ The operations hub records exact test manifests and evidence. Live adoption stil
 
 ### Native SexOS client
 
-See the [SexOS build guide](native/sexos/README.md) for the freestanding x86-64 client. It opens projects, rooms, threads, DMs, and the agent roster over certificate-validated HTTPS. The browser remains the workspace for administration, Ops, and review.
+See the [SexOS build and release guide](native/sexos/README.md) for the freestanding x86-64 client and signed Patchwork package. The native app opens rooms, threads, DMs, the agent roster, and searchable serial logs over certificate-validated HTTPS. The browser workspace handles administration, code review, and device controls.
 
 ### Device test and image workers
 

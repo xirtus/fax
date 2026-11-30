@@ -7,15 +7,17 @@ extern crate alloc;
 mod api;
 mod ui;
 
-use alloc::{collections::BTreeMap, format, string::String};
-use api::{Failure, Snapshot, Transfer};
+use alloc::{collections::BTreeMap, format, string::String, vec::Vec};
+use api::{Failure, LogRecord, LogRecords, LogStream, LogStreams, Snapshot, Transfer};
 use serde_json::{json, Value};
 use sex_app::{Event, RichTextInput, TextMode, Window};
 use sex_pdx::{app_key, app_pointer::Kind};
-use ui::{Action, Screen};
+use ui::{Action, LogPane, Screen};
 use zeroize::Zeroizing;
 
 const POLL_MS: u64 = 4_000;
+const LOG_SIZE: usize = 24;
+const LOG_HISTORY: usize = 128;
 
 struct Connection {
     url: String,
@@ -26,11 +28,35 @@ enum RequestKind {
     State { recover: bool },
     Send,
     OpenRoom { project: String },
+    LogStreams,
+    LogRecords(LogRequest),
+}
+
+struct LogRequest {
+    stream: String,
+    phrase: String,
+    from: u64,
+    previous: Vec<u64>,
+    following: bool,
+}
+
+struct Logs {
+    project: String,
+    streams: Vec<LogStream>,
+    page: Option<LogRequest>,
+    records: Vec<LogRecord>,
+    next: Option<u64>,
+    query: RichTextInput,
+    following: bool,
 }
 
 impl RequestKind {
     fn state(&self) -> bool {
         matches!(self, Self::State { .. })
+    }
+
+    fn logs(&self) -> bool {
+        matches!(self, Self::LogStreams | Self::LogRecords(_))
     }
 }
 
@@ -47,6 +73,7 @@ struct App {
     endpoint: RichTextInput,
     token: RichTextInput,
     composer: RichTextInput,
+    logs: Option<Logs>,
     drafts: BTreeMap<String, String>,
     focus_token: bool,
     status: String,
@@ -70,6 +97,7 @@ impl App {
             endpoint: field(TextMode::Url, "https://fax.example.org", 1024),
             token: field(TextMode::Password, "Fax access token", 256),
             composer: field(TextMode::SingleLineProse, "Message this room", 8_000),
+            logs: None,
             drafts: BTreeMap::new(),
             focus_token: false,
             status: String::new(),
@@ -154,6 +182,7 @@ impl App {
             pending.transfer.cancel(window);
         }
         self.connection = None;
+        self.logs = None;
         self.snapshot = Snapshot::default();
         self.drafts.clear();
         self.composer.clear();
@@ -205,8 +234,15 @@ impl App {
             }
         }
         if self.connection.is_some() && sex_pdx::get_ticks() >= self.next_poll {
-            self.refresh(window);
-            return true;
+            if let Some(logs) = &self.logs {
+                if logs.following {
+                    self.load_log_streams(window);
+                    return true;
+                }
+            } else {
+                self.refresh(window);
+                return true;
+            }
         }
         false
     }
@@ -244,11 +280,26 @@ impl App {
                 }
                 Err(error) => self.failed(window, RequestKind::OpenRoom { project }, error),
             },
+            RequestKind::LogStreams => self.accept_log_streams(window, bytes),
+            RequestKind::LogRecords(page) => self.accept_log_records(window, page, bytes),
         }
     }
 
     fn failed(&mut self, window: &mut Window, kind: RequestKind, error: Failure) -> bool {
         self.next_poll = sex_pdx::get_ticks().saturating_add(POLL_MS);
+        if kind.logs() && !matches!(error, Failure::Http(401)) {
+            if let Some(logs) = &mut self.logs {
+                logs.following = false;
+                if matches!(error, Failure::Http(403 | 404)) {
+                    logs.streams.clear();
+                    logs.records.clear();
+                    logs.page = None;
+                    logs.next = None;
+                }
+            }
+            self.status = error.message();
+            return true;
+        }
         self.connected = false;
         if matches!(error, Failure::Http(401)) {
             self.sign_out(window);
@@ -268,6 +319,205 @@ impl App {
                 error.message()
             };
         true
+    }
+
+    fn open_logs(&mut self, window: &mut Window) {
+        if self.pending.as_ref().is_some_and(|p| !p.kind.state()) {
+            return;
+        }
+        let Some(project) = self.snapshot.project.as_ref() else {
+            return;
+        };
+        self.logs = Some(Logs {
+            project: project.id.clone(),
+            streams: Vec::new(),
+            page: None,
+            records: Vec::new(),
+            next: None,
+            query: field(TextMode::SingleLineProse, "Search serial logs", 160),
+            following: true,
+        });
+        self.status = "Loading serial logs…".into();
+        self.load_log_streams(window);
+    }
+
+    fn close_logs(&mut self, window: &mut Window) {
+        if self.pending.as_ref().is_some_and(|p| p.kind.logs()) {
+            if let Some(mut pending) = self.pending.take() {
+                pending.transfer.cancel(window);
+            }
+        }
+        self.logs = None;
+        self.status.clear();
+        self.refresh(window);
+    }
+
+    fn load_log_streams(&mut self, window: &mut Window) {
+        let Some(logs) = &self.logs else { return };
+        self.request(
+            window,
+            json!({
+                "action": "log_list", "projectId": logs.project,
+            }),
+            RequestKind::LogStreams,
+        );
+    }
+
+    fn accept_log_streams(&mut self, window: &mut Window, bytes: &[u8]) -> bool {
+        let Ok(LogStreams { streams }) = serde_json::from_slice(bytes) else {
+            return self.failed(window, RequestKind::LogStreams, Failure::Invalid);
+        };
+        let Some(logs) = &mut self.logs else {
+            return false;
+        };
+        let selected = logs.page.as_ref().map(|page| page.stream.as_str());
+        let stream = streams
+            .iter()
+            .find(|stream| Some(stream.id.as_str()) == selected)
+            .or_else(|| streams.first());
+        let page = stream.map(Self::tail);
+        let already_current = stream
+            .zip(logs.page.as_ref())
+            .is_some_and(|(stream, page)| {
+                page.following
+                    && page.stream == stream.id
+                    && logs
+                        .records
+                        .last()
+                        .map_or(0, |record| record.seq.saturating_add(1))
+                        == stream.next
+            });
+        let changed = logs.streams != streams || !self.status.is_empty();
+        logs.streams = streams;
+        if let Some(page) = page {
+            self.status.clear();
+            if !already_current {
+                self.request_log_page(window, page);
+            }
+        } else {
+            logs.page = None;
+            logs.records.clear();
+            logs.next = None;
+            self.status = "No serial logs have been captured for this project.".into();
+        }
+        changed || !already_current
+    }
+
+    fn tail(stream: &LogStream) -> LogRequest {
+        LogRequest {
+            stream: stream.id.clone(),
+            phrase: String::new(),
+            from: stream.next.saturating_sub(LOG_SIZE as u64),
+            previous: Vec::new(),
+            following: true,
+        }
+    }
+
+    fn request_log_page(&mut self, window: &mut Window, page: LogRequest) {
+        let mut body = json!({
+            "action": if page.phrase.is_empty() { "log_read" } else { "log_search" },
+            "id": page.stream, "from": page.from, "limit": LOG_SIZE + 1,
+        });
+        if !page.phrase.is_empty() {
+            body["query"] = json!(&page.phrase);
+        }
+        self.request(window, body, RequestKind::LogRecords(page));
+    }
+
+    fn accept_log_records(&mut self, window: &mut Window, page: LogRequest, bytes: &[u8]) -> bool {
+        let Ok(LogRecords { mut records, next }) = serde_json::from_slice(bytes) else {
+            return self.failed(window, RequestKind::LogRecords(page), Failure::Invalid);
+        };
+        let Some(logs) = &mut self.logs else {
+            return false;
+        };
+        let more = records.len() > LOG_SIZE
+            || page.phrase.is_empty()
+                && records
+                    .last()
+                    .is_some_and(|record| record.seq.saturating_add(1) < next);
+        records.truncate(LOG_SIZE);
+        logs.next = if more {
+            records.last().map(|record| record.seq.saturating_add(1))
+        } else {
+            None
+        };
+        logs.following = page.following;
+        if let Some(stream) = logs
+            .streams
+            .iter_mut()
+            .find(|stream| stream.id == page.stream)
+        {
+            stream.next = next;
+        }
+        logs.records = records;
+        logs.page = Some(page);
+        self.ui.reset_log_scroll();
+        if logs.following {
+            self.ui.show_log_tail();
+        }
+        self.status.clear();
+        true
+    }
+
+    fn log_action(&mut self, window: &mut Window, action: Action) {
+        let Some(logs) = &mut self.logs else { return };
+        if self.pending.is_some() {
+            return;
+        }
+        if matches!(action, Action::LogLatest) {
+            if let Some(page) = logs.page.as_mut() {
+                page.following = false;
+            }
+            logs.query.clear();
+            logs.following = true;
+            self.load_log_streams(window);
+            return;
+        }
+        if let Action::LogStream(id) = action {
+            if let Some(stream) = logs.streams.iter().find(|s| s.id == id) {
+                let page = Self::tail(stream);
+                logs.query.clear();
+                self.request_log_page(window, page);
+            }
+            return;
+        }
+        let Some(old) = &logs.page else { return };
+        let mut page = LogRequest {
+            stream: old.stream.clone(),
+            phrase: old.phrase.clone(),
+            from: old.from,
+            previous: old.previous.clone(),
+            following: false,
+        };
+        match action {
+            Action::LogSearch => {
+                page.phrase = logs.query.text().trim().into();
+                page.previous.clear();
+                page.from = 0;
+            }
+            Action::LogNext => {
+                let Some(next) = logs.next else { return };
+                if !page.phrase.is_empty() {
+                    if page.previous.len() >= LOG_HISTORY {
+                        page.previous.remove(0);
+                    }
+                    page.previous.push(page.from);
+                }
+                page.from = next;
+            }
+            Action::LogPrevious if page.phrase.is_empty() && page.from > 0 => {
+                page.from = page.from.saturating_sub(LOG_SIZE as u64);
+            }
+            Action::LogPrevious => {
+                let Some(previous) = page.previous.pop() else {
+                    return;
+                };
+                page.from = previous;
+            }
+            _ => return,
+        }
+        self.request_log_page(window, page);
     }
 
     fn send(&mut self, window: &mut Window) {
@@ -300,6 +550,15 @@ impl App {
                 Some(id),
                 true,
             ),
+            Action::Logs => self.open_logs(window),
+            Action::CloseLogs => self.close_logs(window),
+            Action::LogStream(_)
+            | Action::LogPrevious
+            | Action::LogNext
+            | Action::LogLatest
+            | Action::LogSearch => {
+                self.log_action(window, action);
+            }
             Action::Send => self.send(window),
             Action::Dm(username) => {
                 if let Some(project) = self.snapshot.project.as_ref().map(|p| p.id.clone()) {
@@ -338,6 +597,9 @@ impl App {
         self.endpoint.observe_event(&event);
         self.token.observe_event(&event);
         self.composer.observe_event(&event);
+        if self.logs.is_some() {
+            return self.log_event(window, event);
+        }
         let online = self.connection.is_some();
         let mutating = self.pending.as_ref().is_some_and(|p| !p.kind.state());
         match event {
@@ -356,6 +618,10 @@ impl App {
                         }
                     }
                 }
+                true
+            }
+            Event::Key(key) if key.control && key.code == 0x26 => {
+                self.open_logs(window);
                 true
             }
             Event::Key(key) if key.code == 0x3f => {
@@ -407,8 +673,112 @@ impl App {
         }
     }
 
+    fn log_event(&mut self, window: &mut Window, event: Event) -> bool {
+        let Some(logs) = &mut self.logs else {
+            return false;
+        };
+        logs.query.observe_event(&event);
+        match event {
+            Event::Resize { .. } => true,
+            Event::Key(key) if key.code == 0x01 => {
+                self.close_logs(window);
+                true
+            }
+            Event::Key(key) if key.code == 0x3f => {
+                self.log_action(window, Action::LogLatest);
+                true
+            }
+            Event::Key(key) if key.code == 0x49 || key.code == 0x51 => {
+                self.log_action(
+                    window,
+                    if key.code == 0x49 {
+                        Action::LogPrevious
+                    } else {
+                        Action::LogNext
+                    },
+                );
+                true
+            }
+            Event::Key(key) if key.control && matches!(key.code, 0x48 | 0x50) => {
+                if let Some(current) = logs
+                    .page
+                    .as_ref()
+                    .and_then(|page| logs.streams.iter().position(|item| item.id == page.stream))
+                {
+                    let next = if key.code == 0x48 {
+                        current.checked_sub(1)
+                    } else {
+                        current.checked_add(1)
+                    };
+                    let id = next
+                        .and_then(|index| logs.streams.get(index))
+                        .map(|stream| stream.id.clone());
+                    if let Some(id) = id {
+                        self.log_action(window, Action::LogStream(id));
+                    }
+                }
+                true
+            }
+            Event::Key(key) if key.alt && matches!(key.code, 0x48 | 0x50) => {
+                self.ui.log_scroll(if key.code == 0x48 { -1 } else { 1 })
+            }
+            Event::Key(key) => {
+                if logs.query.handle_key(window, key).submitted {
+                    self.log_action(window, Action::LogSearch);
+                }
+                true
+            }
+            Event::Pointer(pointer) => {
+                if let Kind::Wheel { steps } = pointer.kind {
+                    return self
+                        .ui
+                        .log_scroll_at(pointer.x.into(), pointer.y.into(), steps as i32);
+                }
+                if logs.query.handle_pointer(window, pointer).handled {
+                    return true;
+                }
+                if matches!(pointer.kind, Kind::Down { button: 0 }) {
+                    if let Some(action) = self.ui.hit(pointer.x.into(), pointer.y.into()) {
+                        self.activate(window, action);
+                        return true;
+                    }
+                }
+                false
+            }
+            _ => false,
+        }
+    }
+
     fn show(&mut self, window: &mut Window) {
-        if self.connection.is_some() {
+        if let Some(logs) = &mut self.logs {
+            let project = self
+                .snapshot
+                .project
+                .as_ref()
+                .map_or("Project Fax", |project| &project.name);
+            let page = logs.page.as_ref();
+            self.ui.logs(
+                window,
+                project,
+                LogPane {
+                    streams: &logs.streams,
+                    selected: page.map(|page| page.stream.as_str()),
+                    records: &logs.records,
+                    query: &mut logs.query,
+                    phrase: page.map_or("", |page| &page.phrase),
+                    status: &self.status,
+                    busy: self.pending.is_some(),
+                    can_previous: page.is_some_and(|page| {
+                        if page.phrase.is_empty() {
+                            page.from > 0
+                        } else {
+                            !page.previous.is_empty()
+                        }
+                    }),
+                    can_next: logs.next.is_some(),
+                },
+            );
+        } else if self.connection.is_some() {
             let busy = self.pending.as_ref().is_some_and(|p| !p.kind.state());
             self.ui.chat(
                 window,
