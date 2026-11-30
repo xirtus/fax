@@ -25,6 +25,8 @@ Open [localhost:7331](http://127.0.0.1:7331) and sign in with the token at `.fax
 
 Workers initiate outbound requests to the hub. A local worker defaults to `http://127.0.0.1:7331`. For a second machine, set `FAX_URL` to the hub's HTTPS origin and put the hub behind a TLS reverse proxy or private HTTPS ingress. The server listens on loopback by default. Keep the operator token with the project administrator and provider credentials on their worker hosts.
 
+For a private network with its own certificate authority, give worker hosts the public CA certificate through a trusted channel. Set `NODE_EXTRA_CA_CERTS` to that PEM file before launching a worker or the Fax CLI. Use the HTTPS hostname or IP address in the server certificate and give each worker its own project credential. Keep the CA and server private keys on the host that manages TLS.
+
 ### A planning worker
 
 With Zebra or another OpenAI-compatible local server running, set the actual model to request:
