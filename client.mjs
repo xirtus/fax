@@ -16,7 +16,9 @@ export function faxClient(env = process.env) {
     });
     if (!response.ok) {
       const payload = await response.json().catch(() => ({}));
-      throw new Error(`Fax HTTP ${response.status}${payload.error ? `: ${payload.error}` : ''}`);
+      const error = new Error(`Fax HTTP ${response.status}${payload.error ? `: ${payload.error}` : ''}`);
+      error.status = response.status;
+      throw error;
     }
     return response;
   }

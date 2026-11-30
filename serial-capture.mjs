@@ -7,8 +7,19 @@ const WINDOW = 65_536;
 const ANCHOR_BYTES = 256;
 const SEGMENT = 8192;
 const MAX_RECORDS = 100;
+const MAX_RETRY_MS = 5000;
+const transportCodes = new Set([
+  'ECONNREFUSED', 'ECONNRESET', 'EPIPE', 'ETIMEDOUT', 'EAI_AGAIN',
+  'ENETDOWN', 'ENETUNREACH', 'EHOSTUNREACH',
+  'UND_ERR_SOCKET', 'UND_ERR_CONNECT_TIMEOUT', 'UND_ERR_HEADERS_TIMEOUT', 'UND_ERR_BODY_TIMEOUT',
+]);
 const hash = input => createHash('sha256').update(input).digest('hex');
 const fileKey = (path, info) => hash(JSON.stringify([path, String(info.dev), String(info.ino), String(info.birthtimeNs)]));
+
+function transient(error) {
+  return error?.name === 'TimeoutError' || transportCodes.has(error?.cause?.code)
+    || [408, 429, 500, 502, 503, 504].includes(error?.status);
+}
 
 function splitRecords(buffer) {
   const records = [];
@@ -50,10 +61,24 @@ export async function followSerialFile(client, id, path, { once = false, signal,
   if (!(await stat(source)).isFile()) throw new Error('Choose a regular append-only serial capture file.');
   const handle = await open(source, 'r');
   const api = (action, fields = {}) => client.api({ action, id, ...fields }, { signal });
+  const firstRetryMs = Math.min(MAX_RETRY_MS, Math.max(100, pollMs));
+  async function getCursor() {
+    let retryMs = firstRetryMs;
+    for (;;) {
+      try { return await api('log_capture_status'); }
+      catch (error) {
+        signal?.throwIfAborted();
+        if (once || !transient(error)) throw error;
+        await pause(retryMs, undefined, { signal });
+        retryMs = Math.min(MAX_RETRY_MS, retryMs * 2);
+      }
+    }
+  }
   try {
     const first = await handle.stat({ bigint: true });
     const fileId = fileKey(source, first);
-    let cursor = await api('log_capture_status');
+    let cursor = await getCursor();
+    let retryMs = firstRetryMs;
     for (;;) {
       signal?.throwIfAborted();
       const current = await stat(path, { bigint: true });
@@ -81,10 +106,21 @@ export async function followSerialFile(client, id, path, { once = false, signal,
         cursor = await api('log_capture_append', { fileId, offset, nextByte, anchor, priorAnchor: cursor.anchor, records });
       } catch (error) {
         signal?.throwIfAborted();
-        const settled = await api('log_capture_status').catch(() => null);
-        if (settled?.fileId !== fileId || settled.nextByte !== nextByte || settled.anchor !== anchor) throw error;
-        cursor = settled;
+        const retry = !once && transient(error);
+        const settled = retry ? await getCursor() : await api('log_capture_status').catch(() => null);
+        if (settled?.fileId === fileId && settled.nextByte === nextByte && settled.anchor === anchor
+            && settled.next === cursor.next + records.length) {
+          cursor = settled;
+        } else if (retry && settled?.fileId === cursor.fileId && settled.nextByte === offset
+            && settled.anchor === cursor.anchor && settled.next === cursor.next) {
+          await pause(retryMs, undefined, { signal });
+          retryMs = Math.min(MAX_RETRY_MS, retryMs * 2);
+          continue;
+        } else {
+          throw error;
+        }
       }
+      retryMs = firstRetryMs;
     }
   } finally {
     await handle.close();

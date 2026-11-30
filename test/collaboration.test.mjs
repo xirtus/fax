@@ -3,9 +3,11 @@ import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { once } from 'node:events';
 import { appendFile, mkdtemp, rename, rm, writeFile } from 'node:fs/promises';
+import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { setTimeout as pause } from 'node:timers/promises';
 import test from 'node:test';
 import { faxClient } from '../client.mjs';
 import { followSerialFile } from '../serial-capture.mjs';
@@ -144,6 +146,71 @@ test('serial capture resumes the exact byte across process starts and rejects re
   await writeFile(path, startup + payload + 'partial completion\n');
   await assert.rejects(open(client), /capture file changed or shrank/);
   assert.equal(call({ action: 'log_read', id }, reader).next, second.next);
+});
+
+test('continuous serial capture recovers before and after a committed write', async t => {
+  const { call, url, projectId, invite } = await openHub(t, { http: true });
+  const directory = await mkdtemp(join(tmpdir(), 'fax-serial-retry-'));
+  const source = invite('capture', 'device');
+  const reader = invite('reader', 'chat');
+  const { id } = call({ action: 'log_create', projectId, label: 'Serial test', source: 'Capture file' }, source);
+  const path = join(directory, 'serial.log');
+  const bytes = 'before outage\nduring outage\n';
+  await writeFile(path, bytes);
+  let writes = 0;
+  let statusCalls = 0;
+  const proxy = createServer(async (req, res) => {
+    const chunks = [];
+    for await (const chunk of req) chunks.push(chunk);
+    const body = Buffer.concat(chunks);
+    const { action } = JSON.parse(body);
+    const append = action === 'log_capture_append';
+    if (!append && [1, 3, 5].includes(++statusCalls)) {
+      res.writeHead(503).end();
+      return;
+    }
+    if (append && ++writes === 1) {
+      req.socket.destroy();
+      return;
+    }
+    const response = await fetch(url + '/api', {
+      method: 'POST', headers: { authorization: req.headers.authorization, 'content-type': 'application/json' }, body,
+    });
+    const payload = Buffer.from(await response.arrayBuffer());
+    if (append && writes === 2) {
+      req.socket.destroy();
+      return;
+    }
+    res.writeHead(response.status, { 'content-type': 'application/json' }).end(payload);
+  }).listen(0, '127.0.0.1');
+  const abort = new AbortController();
+  t.after(async () => {
+    abort.abort();
+    await new Promise(resolve => {
+      proxy.close(resolve);
+      proxy.closeAllConnections();
+    });
+    await rm(directory, { recursive: true, force: true });
+  });
+  await once(proxy, 'listening');
+  const address = `http://127.0.0.1:${proxy.address().port}`;
+  const client = faxClient({ FAX_URL: address, FAX_TOKEN: source });
+  const capture = followSerialFile(client, id, path, { signal: abort.signal, pollMs: 10 });
+  const cancelled = assert.rejects(capture, { name: 'AbortError' });
+  for (let attempt = 0; attempt < 100 && statusCalls < 6; attempt++) await pause(20);
+  assert.equal(statusCalls, 6);
+  assert.equal(writes, 2);
+  assert.equal(call({ action: 'log_capture_status', id }, source).nextByte, Buffer.byteLength(bytes));
+  await appendFile(path, 'after recovery\n');
+  for (let attempt = 0; attempt < 100 && call({ action: 'log_capture_status', id }, source).next < 3; attempt++) {
+    await pause(20);
+  }
+  assert.deepEqual(call({ action: 'log_read', id }, reader).records.map(record => record.body),
+    ['before outage', 'during outage', 'after recovery']);
+  abort.abort();
+  await cancelled;
+  const unauthorized = faxClient({ FAX_URL: url, FAX_TOKEN: reader });
+  await assert.rejects(followSerialFile(unauthorized, id, path), { status: 403 });
 });
 
 test('only accepted exact Git heads can queue separately approved publication', async t => {
