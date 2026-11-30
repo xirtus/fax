@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { createHash } from 'node:crypto';
+import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as pause } from 'node:timers/promises';
@@ -8,6 +9,7 @@ import { faxClient } from '../client.mjs';
 import { claimX17, runX17 } from '../fax-x17.mjs';
 import { createFaxServer } from '../server.mjs';
 import { Store, token } from '../store.mjs';
+import { uploadFile } from '../upload-file.mjs';
 
 const fakeBridge = `import { appendFileSync, readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
@@ -32,10 +34,11 @@ if (method === 'status') {
 async function setup(t, { bridge = {}, second = false, now = Date.now } = {}) {
   const dir = await mkdtemp(join(tmpdir(), 'fax-x17-adapter-'));
   const adminToken = token();
-  const store = new Store(':memory:', adminToken, { now });
+  const store = new Store(':memory:', adminToken, { now, artifactPath:join(dir, 'artifacts') });
   const server = createFaxServer(store);
   t.after(async () => {
     await new Promise((done, reject) => server.close(error => error ? reject(error) : done()));
+    store.artifacts.close();
     store.db.close();
     await rm(dir, { recursive:true, force:true });
   });
@@ -189,4 +192,63 @@ test('monitors Tether during a long mutation and freezes on disconnect before th
   await assert.rejects(fax.run('hotswap', ['sexdisplay', elf], { renewalMs:80 }), /disconnected.*reconciliation/);
   assert.ok(performance.now() - began < 2_800, 'monitor interrupted the in-flight bridge call');
   assert.equal((await fax.state()).status, 'reconcile');
+});
+
+test('OTA for an image run requires the matching lease, unchanged proof and verified image bytes', async t => {
+  const fax = await setup(t, { bridge:{ result:{ state:'written' } } });
+  const source = { repo:'owner/sexos', ref:'refs/pull/1/head', head:'e'.repeat(40) };
+  await fax.op('image_head', source);
+  const { id:runId, digest } = await fax.op('image_enqueue', {
+    title:'Pinned x17 fixture', baseHead:'d'.repeat(40), entries:[{ ...source, checks:['boot-image'] }],
+  });
+  const { run } = await fax.op('image_claim');
+  const release = join(fax.dir, 'release');
+  await mkdir(release);
+  const image = Buffer.alloc(512, 1);
+  const sha256 = createHash('sha256').update(image).digest('hex');
+  const imagePath = join(release, 'sexos-boot.img');
+  const receipt = { projectId:fax.projectId, runId, digest, version:'19', image:{ sha256, size:image.length } };
+  const files = {
+    'receipt.json': JSON.stringify(receipt),
+    'build.log': 'fixture build',
+    'sexos-boot.img': image,
+    'fax-release.json': JSON.stringify(receipt),
+    'sexos-update.txt': ['version=19', 'image=sexos-boot.img', 'bytes=512', 'sha256=' + sha256].join('\n'),
+    'sexos-update.sig': 'fixture signature',
+  };
+  await Promise.all(Object.entries(files).map(([name, data]) => writeFile(join(release, name), data)));
+  const artifacts = {};
+  for (const [key, name] of Object.entries({ receipt:'receipt.json', log:'build.log', bootImage:'sexos-boot.img' })) {
+    artifacts[key] = (await uploadFile(fax.operator, fax.projectId, join(release, name))).id;
+  }
+  await fax.op('image_finish', {
+    id:runId, claim:run.claim, digest, artifacts, results:[{ ...source, checks:[{ name:'boot-image', passed:true }] }],
+  });
+
+  const mutations = async () => (await fax.calls()).filter(call => call.method === 'ota_push');
+  await assert.rejects(fax.run('ota_run', [runId, release]), /different image run/);
+  assert.deepEqual(await mutations(), []);
+  await fax.run('release');
+  const { id } = await fax.op('x17_request', { purpose:'Verify pinned run', buildId:runId, durationMinutes:5 });
+  const { lease } = await claimX17(fax.operator, fax.projectId);
+  const apply = () => fax.run('ota_run', [runId, release], {
+    id, env:{ ...process.env, FAX_TETHER_BIN:join(fax.dir, 'bridge.mjs'), FAX_X17_CLAIM:lease.claim },
+  });
+
+  await writeFile(imagePath, Buffer.alloc(image.length, 2));
+  await assert.rejects(apply(), /failed its Fax digest check/);
+  assert.deepEqual(await mutations(), []);
+  await writeFile(imagePath, image);
+  await writeFile(join(release, 'sexos-update.txt'), 'version=20');
+  await assert.rejects(apply(), /signed index does not name the pinned image/);
+  assert.deepEqual(await mutations(), []);
+  await writeFile(join(release, 'sexos-update.txt'), files['sexos-update.txt']);
+  assert.deepEqual(await apply(), { state:'written' });
+  const [ota] = await mutations();
+  assert.notEqual(ota.params.dir, release);
+  await assert.rejects(stat(ota.params.dir), { code:'ENOENT' });
+
+  await fax.op('image_head', { ...source, expectedHead:source.head, head:'f'.repeat(40) });
+  await assert.rejects(apply(), /current passing proof/);
+  assert.equal((await mutations()).length, 1);
 });

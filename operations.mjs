@@ -289,7 +289,7 @@ export class Operations {
     const now = this.now();
     const expiresAt = Math.min(now + X17_TTL, row.deadline_at);
     this.db.prepare('UPDATE fax_x17_requests SET expires_at = ?, updated_at = ? WHERE id = ?').run(expiresAt, now, row.id);
-    return { status: 'active', expiresAt, remainingMs: expiresAt - now, deadlineAt: row.deadline_at };
+    return { status: 'active', buildId: row.build_id, expiresAt, remainingMs: expiresAt - now, deadlineAt: row.deadline_at };
   }
 
   endX17(row, status, note) {

@@ -1,14 +1,18 @@
 #!/usr/bin/env node
-import { open, realpath, stat, unlink } from 'node:fs/promises';
+import { createHash } from 'node:crypto';
+import { constants, createReadStream } from 'node:fs';
+import { copyFile, lstat, mkdtemp, open, readFile, realpath, rm, stat, unlink } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { isAbsolute, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { faxClient } from './client.mjs';
+import { verifyImageRun } from './fax-sign-image.mjs';
 import { launchWorkerChild, stopWorkerChild } from './scripts/child-process.mjs';
 
 const usage = `Project Fax x17 adapter
   fax-x17.mjs claim PROJECT
   fax-x17.mjs PROJECT LEASE status | sysinfo | screenshot
+  fax-x17.mjs PROJECT LEASE ota_run RUN RELEASE_DIR
   fax-x17.mjs PROJECT LEASE ota_push RELEASE_DIR
   fax-x17.mjs PROJECT LEASE hotswap SERVER ELF
   fax-x17.mjs PROJECT LEASE restart
@@ -40,15 +44,18 @@ async function commandSpec(command, args) {
     case 'screenshot':
       if (!args.length) return { method: command, params: {}, timeout: 35_000, tier: 0 };
       break;
+    case 'ota_run':
     case 'ota_push': {
-      if (args.length !== 1) break;
-      const dir = await localPath(args[0], 'signed release directory');
+      const pinned = command === 'ota_run';
+      if (args.length !== (pinned ? 2 : 1)) break;
+      const runId = pinned ? requireId(args[0], 'image run') : undefined;
+      const dir = await localPath(args.at(-1), 'signed release directory');
       if (!(await stat(dir)).isDirectory()) throw new Error('Choose the signed release directory.');
       for (const name of releaseFiles) {
         const file = await stat(join(dir, name));
         if (!file.isFile() || file.size === 0) throw new Error(`Provide the signed release file ${name}.`);
       }
-      return { method: 'ota_push', params: { dir, apply: true }, timeout: 50 * 60_000, tier: 2, mutation: true };
+      return { method: 'ota_push', runId, params: { dir, apply: true }, timeout: 50 * 60_000, tier: 2, mutation: true };
     }
     case 'hotswap': {
       if (args.length !== 2 || !/^(?:[a-z][a-z0-9_-]{0,39}|[1-9]\d{0,8})$/i.test(args[0])) break;
@@ -72,6 +79,45 @@ async function commandSpec(command, args) {
       break;
   }
   throw new Error('Choose an allowed x17 operation and its exact arguments. Run with --help.');
+}
+
+async function stagePinnedRelease(client, projectId, spec, scratch, signal) {
+  const { runId, params: { dir } } = spec;
+  const sidecar = join(dir, 'fax-release.json');
+  const metadata = await lstat(sidecar);
+  if (!metadata.isFile() || metadata.size > 8192) throw new Error('Provide a regular Fax release receipt.');
+  const receipt = JSON.parse(await readFile(sidecar, { encoding: 'utf8', signal }));
+  const pinned = await verifyImageRun(client, projectId, runId, { signal });
+  const image = await client.api({ action: 'artifact_status', id: pinned.artifacts.bootImage }, { signal });
+  if (receipt?.projectId !== projectId || receipt.runId !== runId || receipt.digest !== pinned.digest ||
+      receipt.image?.sha256 !== image.sha256 || receipt.image?.size !== image.size ||
+      !image.complete || image.projectId !== projectId || image.name !== 'sexos-boot.img') {
+    throw new Error('This release does not match the verified image run.');
+  }
+  for (const name of releaseFiles) {
+    const source = join(dir, name);
+    const file = await lstat(source);
+    const expected = name === 'sexos-boot.img' ? image.size : 16384;
+    if (!file.isFile() || !file.size || file.size > expected ||
+        (name === 'sexos-boot.img' && file.size !== expected)) {
+      throw new Error('The release files differ from the verified image package.');
+    }
+    await copyFile(source, join(scratch, name), constants.COPYFILE_EXCL);
+    signal.throwIfAborted();
+  }
+  const hash = createHash('sha256');
+  for await (const chunk of createReadStream(join(scratch, image.name), { signal })) hash.update(chunk);
+  if (hash.digest('hex') !== image.sha256) throw new Error('The local boot image failed its Fax digest check.');
+  const signedIndex = await readFile(join(scratch, 'sexos-update.txt'), { encoding: 'utf8', signal });
+  const index = signedIndex.split(/\r?\n/);
+  if (!index.includes(`sha256=${image.sha256}`) || !index.includes(`bytes=${image.size}`) ||
+      !index.includes(`version=${receipt.version}`) || !index.includes('image=sexos-boot.img')) {
+    throw new Error('The signed index does not name the pinned image and release version.');
+  }
+  const current = await verifyImageRun(client, projectId, runId, { signal });
+  if (current.digest !== pinned.digest || current.artifacts.bootImage !== pinned.artifacts.bootImage) {
+    throw new Error('The image run changed before Tether could start.');
+  }
 }
 
 async function bridgeConfig(env) {
@@ -167,7 +213,7 @@ function verifyMutation(command, reply) {
   if (command === 'restart' && (reply?.code !== 0 || reply.still_running === true)) {
     throw new BridgeError('Tether did not confirm that restart finished.', true);
   }
-  if (command === 'ota_push' && !['written', 'current'].includes(reply?.state)) {
+  if (['ota_push', 'ota_run'].includes(command) && !['written', 'current'].includes(reply?.state)) {
     throw new BridgeError('Tether did not confirm a verified OTA result.', true);
   }
   if (command === 'hotswap' && (!Number.isInteger(reply?.pd) || !Number.isInteger(reply?.bytes) || reply.bytes <= 0)) {
@@ -220,6 +266,7 @@ export async function runX17(client, { projectId, id, command, args = [], env = 
   let current = false;
   let attemptedMutation = false;
   let reconcileAttempted = false;
+  let releaseScratch;
 
   function renew() {
     if (inFlight) return inFlight;
@@ -234,6 +281,7 @@ export async function runX17(client, { projectId, id, command, args = [], env = 
       clearTimeout(expiry);
       expiry = setTimeout(() => controller.abort(new Error('The Fax x17 window reached its deadline.')), remaining);
       current = true;
+      return lease;
     }).catch(error => {
       controller.abort(error);
       throw error;
@@ -285,8 +333,16 @@ export async function runX17(client, { projectId, id, command, args = [], env = 
     const status = await confirmedStatus(bridge, caller, scoped, spec.tier);
     scoped.throwIfAborted();
     if (command === 'status') return status;
-    await renew();
+    const lease = await renew();
     scoped.throwIfAborted();
+    if (spec.runId) {
+      if (lease.buildId !== spec.runId) throw new Error('The x17 lease was issued for a different image run.');
+      releaseScratch = await mkdtemp(join(tmpdir(), 'fax-x17-release-'));
+      await stagePinnedRelease(client, projectId, spec, releaseScratch, scoped);
+      spec.params.dir = releaseScratch;
+      await confirmedStatus(bridge, caller, scoped, spec.tier);
+      scoped.throwIfAborted();
+    }
     if (command === 'release') {
       clearInterval(timer);
       return await operation(client, 'x17_release', { ...fields, note: spec.note });
@@ -314,7 +370,8 @@ export async function runX17(client, { projectId, id, command, args = [], env = 
     clearInterval(timer);
     await inFlight?.catch(() => {});
     clearTimeout(expiry);
-    await unlock();
+    try { if (releaseScratch) await rm(releaseScratch, { recursive: true, force: true }); }
+    finally { await unlock(); }
   }
 }
 

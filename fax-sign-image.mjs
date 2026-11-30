@@ -15,8 +15,8 @@ const artifactId = value => typeof value === 'string' && /^[0-9a-f-]{36}$/.test(
 const sha256 = value => typeof value === 'string' && /^[0-9a-f]{64}$/.test(value)
 const maxImage = 2 * 1024 ** 3
 
-async function verifyRun(client, projectId, id) {
-  const { run } = await client.api({ action: 'operations', op: 'image_run', projectId, id })
+export async function verifyImageRun(client, projectId, id, { signal } = {}) {
+  const { run } = await client.api({ action: 'operations', op: 'image_run', projectId, id }, { signal })
   if (run?.id !== id || run.status !== 'passed' || run.currentProof !== true ||
       !sha256(run.digest) || !artifactId(run.artifacts?.bootImage) || !artifactId(run.artifacts?.receipt)) {
     throw new Error('The run needs current passing proof and an attached boot image and build receipt.')
@@ -77,7 +77,7 @@ export async function signImage(client, {
     if (error.code !== 'ENOENT') throw error
     return undefined
   })) throw new Error('Choose a new release output directory.')
-  const run = await verifyRun(client, projectId, runId)
+  const run = await verifyImageRun(client, projectId, runId)
   const receipt = await readReceipt(client, run.artifacts.receipt)
   const image = receipt?.image
   const entries = run.manifest.entries.map(({ repo, ref, head }) => ({ repo, ref, head }))
@@ -94,7 +94,7 @@ export async function signImage(client, {
     await saveImage(client, run.artifacts.bootImage, target, image)
     await invoke(signer, ['sign', privateKey, version, target, temp])
     await invoke(signer, ['verify', publicKey, temp])
-    const latest = await verifyRun(client, projectId, runId)
+    const latest = await verifyImageRun(client, projectId, runId)
     if (latest.digest !== run.digest || latest.artifacts.bootImage !== run.artifacts.bootImage ||
         latest.artifacts.receipt !== run.artifacts.receipt) {
       throw new Error('The current image proof changed while preparing the release.')
