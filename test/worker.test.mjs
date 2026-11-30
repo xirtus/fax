@@ -230,7 +230,7 @@ globalThis.fetch = async (url, options) => {
     const codeOnce = () => run(process.execPath, [...runtimeArgs, worker, '--once'], { env: codingEnv })
     const independent = join(dir, 'independent-checkout')
     if (branchMode) {
-      await run('git', ['clone', '--no-local', source, independent])
+      await run('git', ['clone', '--no-local', '--config', 'core.autocrlf=false', source, independent])
       await run('git', ['remote', 'set-url', 'origin', `https://github.com/${repository}.git`], { cwd: independent })
     }
     await codeOnce()
