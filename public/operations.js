@@ -1,3 +1,5 @@
+import { openSerialLogs } from "./serial-logs.js";
+
 const leaseStatus = {
   queued: "Queued", active: "Active", reconcile: "Needs reconciliation",
   released: "Released", cancelled: "Cancelled", resolved: "Resolved",
@@ -15,6 +17,8 @@ export function createOperationsUI({api, current, render, refreshProject, esc, b
   let loadingProject;
   let sequence = 0;
   let loadError = "";
+  let logView;
+  let logProject;
 
   async function refresh(projectId, force = false) {
     if (!projectId || (loadingProject === projectId && !force)) return;
@@ -40,12 +44,20 @@ export function createOperationsUI({api, current, render, refreshProject, esc, b
     sequence++;
     loadedProject = loadingProject = data = undefined;
     loadError = "";
+    projectChanged(undefined);
+  }
+
+  function projectChanged(projectId) {
+    if (logView && projectId !== logProject) {
+      logView.close();
+      logView = logProject = undefined;
+    }
   }
 
   const tile = (title, status, style, meta, note, actions) =>
     `<article class="task-card"><div class="task-title"><h3>${esc(title)}</h3><span class="task-status ${style}">${esc(status)}</span></div><p>${esc(meta)}</p>${note ? `<p>${esc(note)}</p>` : ""}${actions.length ? `<div class="task-actions">${actions.join("")}</div>` : ""}</article>`;
   const section = (title, summary, actions = "", items = "") =>
-    `<section class="operation-section"><div class="panel-heading"><div><h2>${title}</h2><p>${esc(summary)}</p></div></div>${actions ? `<div class="operation-actions">${actions}</div>` : ""}${items}</section>`;
+    `<section class="operation-section"><div class="panel-heading"><div><h2>${title}</h2>${summary ? `<p>${esc(summary)}</p>` : ""}</div></div>${actions ? `<div class="operation-actions">${actions}</div>` : ""}${items}</section>`;
   const tail = (rows, empty) => rows.length ? rows.slice(0, 6).join("")
     + (rows.length > 6 ? `<details class="operation-history"><summary>${rows.length - 6} more</summary>${rows.slice(6).join("")}</details>` : "")
     : `<p class="panel-empty">${empty}</p>`;
@@ -58,6 +70,7 @@ export function createOperationsUI({api, current, render, refreshProject, esc, b
       : "Local worktrees";
     const gitSettings = me.admin ? button("ops-git", "Git settings", "settings") : "";
     let html = section("Git workflow", gitInfo, gitSettings);
+    html += section("Serial logs", "", button("ops-logs", "Browse logs", "tasks"));
     if (loadedProject !== project.id || !data) return html + `<p class="panel-empty">${esc(loadError || "Loading queues…")}</p>`;
     const x17 = data.x17;
     const x17Status = x17.blockedElsewhere ? "Reserved by another project"
@@ -123,6 +136,14 @@ export function createOperationsUI({api, current, render, refreshProject, esc, b
     }
 
     switch (action) {
+      case "ops-logs":
+        logProject = projectId;
+        logView = openSerialLogs({
+          api, modal, projectId,
+          initial:details.stream ? {streamId:details.stream, from:Number(details.from), end:Number(details.end)} : null,
+          back:details.proof ? () => handle("ops-image-view", {id:details.proof}) : null,
+        });
+        return;
       case "ops-git": {
         if (!me.admin) return;
         const currentGit = project.git;
@@ -201,12 +222,16 @@ export function createOperationsUI({api, current, render, refreshProject, esc, b
         const bootProof = boot ? `<article class="task-card"><h3>x17 boot fingerprint matched</h3>
           <p>Reported by @${esc(boot.owner)} · ${esc(new Date(boot.observedAt).toLocaleString())}</p>
           <p>SHA-256 <code>${esc(boot.sha256)}</code></p></article>` : "";
+        const captureRanges = (run.x17Logs || []).map(range => `<article class="task-card">
+          <h3>${esc(range.label)}</h3><p>@${esc(range.owner)} · Offsets ${esc(range.from)}–${esc(range.end)} (end exclusive)</p>
+          <div class="task-actions">${button("ops-logs", "Browse proof log", "tasks", {stream:range.streamId, from:range.from, end:range.end, proof:run.id})}</div>
+        </article>`).join("");
         return modal(run.title, run.currentProof ? "Current proof" : imageStatus[run.status] || run.status,
           `<p class="dialog-note">Base <code>${esc(run.manifest.baseHead)}</code></p>
-          <p class="dialog-note">Manifest <code>${esc(run.digest)}</code></p><div class="task-actions">${downloads}</div><div class="image-proof">${bootProof}${tracks}</div>`);
+          <p class="dialog-note">Manifest <code>${esc(run.digest)}</code></p><div class="task-actions">${downloads}</div><div class="image-proof">${bootProof}${captureRanges}${tracks}</div>`);
       }
     }
   }
 
-  return {markup, reset, refresh, handle};
+  return {markup, reset, refresh, handle, projectChanged};
 }

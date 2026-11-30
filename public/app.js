@@ -328,6 +328,7 @@ function inspectorMarkup(project, me, room) {
 function render(moved = false) {
   if (!snapshot) return;
   const {me, project, room, messages = [], projects = []} = snapshot;
+  operationsUi.projectChanged(project?.id);
   const rooms = project?.rooms || [];
   const timeline = $("timeline");
   const atBottom = timeline.scrollHeight - timeline.scrollTop - timeline.clientHeight < 90;
