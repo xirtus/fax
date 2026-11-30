@@ -104,11 +104,12 @@ async function fetchHead(fetcher, token, source) {
   const reportedRepo = payload?.base?.repo?.full_name;
   const identityMatches = pull
     ? payload?.number === Number(pull) && typeof reportedRepo === 'string' && reportedRepo.toLowerCase() === source.repo
+      && ['open', 'closed'].includes(payload?.state)
     : payload?.ref === source.ref && payload?.object?.type === 'commit';
   if (!head || !identityMatches) {
     throw new ObservationError('GitHub did not confirm the exact configured repository, ref, and commit.');
   }
-  return { head, baseHead };
+  return { head: pull && payload.state === 'closed' ? null : head, baseHead };
 }
 
 function operation(client, projectId, op, fields = {}) {
@@ -144,6 +145,9 @@ async function rollForward(client, { projectId }, fetched) {
       const source = normalizedSource(entry);
       const key = sourceKey(source);
       const observation = fetched.get(key);
+      if (observation?.head === null) {
+        return { status: 'skipped', reason: 'A pull request in the manifest has closed.', previousId: prior.id };
+      }
       if (!observation || current.get(key) !== observation.head) {
         return { status: 'skipped', reason: 'A manifest source lacks a current, configured observation.', previousId: prior.id };
       }
@@ -196,7 +200,8 @@ export async function observeHeads(client, rawConfig, { token, fetcher = fetch }
     const expectedHead = previous.get(key) ?? null;
     try {
       await operation(client, projectId, 'image_head', { ...source, head: result.head, expectedHead });
-      observations.push({ ...source, head: result.head, expectedHead, status: expectedHead === result.head ? 'unchanged' : 'recorded' });
+      const status = result.head === null ? 'closed' : expectedHead === result.head ? 'unchanged' : 'recorded';
+      observations.push({ ...source, head: result.head, expectedHead, status });
       fetched.set(key, result);
     } catch (error) {
       const racing = conflict(error);

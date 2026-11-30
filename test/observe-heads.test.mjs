@@ -10,9 +10,9 @@ const newer = 'd'.repeat(40);
 const pull = { repo: 'xirtus/sexos', ref: 'refs/pull/42/head' };
 const branch = { repo: 'xirtus/sexos', ref: 'refs/heads/topic/Feature' };
 
-function githubPull(head, base = baseHead) {
+function githubPull(head, base = baseHead, state = 'open') {
   return Response.json({
-    number: 42, head: { sha: head, repo: { full_name: 'another-owner/sexos' } },
+    number: 42, state, head: { sha: head, repo: { full_name: 'another-owner/sexos' } },
     base: { sha: base, repo: { full_name: 'Xirtus/SexOS' } },
   });
 }
@@ -150,6 +150,32 @@ test('rolls a moved manifest forward only once, including when its replacement h
   assert.equal(runs.length, 2);
   assert.equal(runs.find(item => item.id === old.id).moved, true);
   assert.equal(runs.find(item => item.id === run.id).currentProof, true);
+});
+
+test('a closed pull request withdraws its current head and preserves historical results', async t => {
+  const { client, config, operation, setHead, image } = setup(t);
+  setHead(pull, original);
+  const queued = image(pull, original);
+  const { run } = operation('image_claim');
+  operation('image_finish', {
+    id: run.id, claim: run.claim, digest: run.digest,
+    results: [{ ...pull, head: original, checks: [{ name: 'Boot', passed: true }, { name: 'Bench', passed: true }] }],
+  });
+  assert.equal(operation('state').images.runs[0].currentProof, true);
+  const report = await observeHeads(client, { ...config, requeueMoved: true }, {
+    fetcher: async () => githubPull(original, baseHead, 'closed'),
+  });
+  assert.equal(report.complete, true);
+  assert.equal(report.observations[0].status, 'closed');
+  assert.equal(report.requeue.status, 'skipped');
+  assert.match(report.requeue.reason, /has closed/);
+  const snapshot = operation('state').images;
+  assert.equal(snapshot.heads[0].head, null);
+  assert.equal(snapshot.runs.length, 1);
+  assert.equal(snapshot.runs[0].currentProof, false);
+  assert.equal(snapshot.runs[0].id, queued.id);
+  assert.equal(snapshot.runs[0].results[0].head, original);
+  assert.throws(() => image(pull, original), { status: 409 });
 });
 
 test('a moved PR base and a branch-only manifest stay off automatic rollforward', async t => {
