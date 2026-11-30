@@ -175,10 +175,17 @@ export class Store {
     return {};
   }
 
-  handoff(me, { taskId, claim, agent, reason, body }) {
+  handoff(me, { taskId, claim, agent, reason, body, automatic = false }) {
     const source = me.admin ? this.getTask(taskId) : this.liveClaim(me, taskId, claim);
     check(['plan', 'code'].includes(source.mode) && ['queued', 'running', 'failed', 'interrupted'].includes(source.status),
       409, 'Choose an open or interrupted planning or coding task.');
+    check(typeof automatic === 'boolean', 400, 'Specify whether the handoff is automatic.');
+    if (automatic) {
+      check(!me.admin && source.mode === 'plan' && body == null, 403,
+        'Automatic handoffs require a live planning claim and preserve the assignment.');
+      check(!this.db.prepare('SELECT 1 FROM automatic_handoffs WHERE task_id = ?').get(source.id),
+        409, 'This assignment already used its automatic handoff.');
+    }
     const assignee = text(agent, 'Replacement', 40);
     check(assignee !== source.agent, 400, 'Choose a different agent.');
     const note = text(reason, 'Handoff reason', 250);
@@ -187,8 +194,9 @@ export class Store {
     const [next] = this.delegate({ username: me.username, admin: true }, {
       roomId: source.room_id,
       tasks: [{ title: `Continue ${source.title}`.slice(0, 90), agent: assignee, mode: source.mode,
-        body: [source.body.slice(0, 1000), `Handoff from @${source.agent}. ${note}`, brief].filter(Boolean).join('\n\n') }],
+        body: automatic ? source.body : [source.body.slice(0, 1000), `Handoff from @${source.agent}. ${note}`, brief].filter(Boolean).join('\n\n') }],
     }).tasks;
+    if (automatic) this.db.prepare('INSERT INTO automatic_handoffs VALUES (?)').run(next.id);
     if (['queued', 'running'].includes(source.status)) {
       this.endTask(source, 'interrupted', `Handed off to @${assignee}. ${note}`, me.username);
     }

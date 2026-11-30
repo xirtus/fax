@@ -49,6 +49,28 @@ function endpoint(raw, label) {
   return url.href.replace(/\/+$/, '')
 }
 
+// Each entry is an operator-selected backup for one project.
+function readFallbacks(raw) {
+  const entries = JSON.parse(raw || '{}')
+  if (!entries || typeof entries !== 'object' || Array.isArray(entries) ||
+      Object.keys(entries).length > 100 || Object.entries(entries).some(
+        ([id, agent]) => !id || id.length > 80 || typeof agent !== 'string' || !/^[a-z][a-z0-9_-]{1,31}$/.test(agent),
+      )) {
+    throw new Error('FAX_PLAN_FALLBACKS must map project IDs to registered agent usernames')
+  }
+  return new Map(Object.entries(entries))
+}
+
+class ProviderLimit extends Error {
+  constructor(status, retryAfter) {
+    super(status === 402 ? 'The planning provider requires payment (HTTP 402).'
+      : 'The planning provider is rate limiting requests (HTTP 429).')
+    const delay = retryAfter?.trim() ?? ''
+    const retryMs = /^\d+$/.test(delay) ? Number(delay) * 1000 : Date.parse(delay) - Date.now()
+    this.cooldown = Number.isFinite(retryMs) ? Math.min(Math.max(retryMs, 1000), 15 * 60_000) : 60_000
+  }
+}
+
 function settings(env, args) {
   if (args.length > 1 || args.some(arg => arg !== '--once')) throw new Error('Usage: node scripts/worker.mjs [--once]')
   if (!env.FAX_TOKEN) throw new Error('Set FAX_TOKEN to a registered agent token')
@@ -113,13 +135,15 @@ function settings(env, args) {
     username,
     controlPort,
     plan,
+    fallbacks: readFallbacks(env.FAX_PLAN_FALLBACKS),
+    planBlockedUntil: 0,
     dsh: env.FAX_DSH_BIN || 'dsh',
     tether: env.FAX_TETHER_BIN || 'tether-bridge',
     once: args.includes('--once'),
   }
 }
 
-async function requestJson(url, body, headers, signal) {
+async function requestJson(url, body, headers, signal, { planningProvider = false } = {}) {
   const response = await fetch(url, {
     method: 'POST',
     redirect: 'error',
@@ -129,6 +153,9 @@ async function requestJson(url, body, headers, signal) {
   })
   if (!response.ok) {
     await response.body?.cancel()
+    if (planningProvider && [402, 429].includes(response.status)) {
+      throw new ProviderLimit(response.status, response.headers.get('retry-after'))
+    }
     throw new Error(`${new URL(url).pathname} returned HTTP ${response.status}`)
   }
   const decoder = new TextDecoder()
@@ -236,7 +263,7 @@ async function askPlan({ provider, base, command, model, key }, assignment, sign
     }
     read = response => [response.choices?.[0]?.message?.content, response.model]
   }
-  const response = await requestJson(url, body, headers, AbortSignal.any([signal, AbortSignal.timeout(180_000)]))
+  const response = await requestJson(url, body, headers, AbortSignal.any([signal, AbortSignal.timeout(180_000)]), { planningProvider: true })
   const [text, observedModel] = read(response)
   return { text, model: observedModel }
 }
@@ -490,9 +517,14 @@ async function work(config, task) {
       .finally(() => { renewal = undefined })
   }, heartbeatMs)
   let output
+  let limit
   try {
     output = await adapters[task.mode](config, task, signal)
   } catch (error) {
+    if (error instanceof ProviderLimit) {
+      limit = error
+      config.planBlockedUntil = Date.now() + error.cooldown
+    }
     console.error(`Task ${task.id} failed: ${error.message}`)
     output = { ok: false, result: bound(error.message, maxResult) }
   } finally {
@@ -500,6 +532,20 @@ async function work(config, task) {
     await renewal
   }
   signal.throwIfAborted()
+  if (limit) {
+    const backup = config.fallbacks.get(task.projectId)
+    if (backup && backup !== task.agent) {
+      try {
+        await api(config, 'handoff', { ...claim, agent: backup, automatic: true, reason: limit.message }, signal)
+        console.info(`Task ${task.id} handed off to @${backup}.`)
+        return true
+      } catch (error) {
+        signal.throwIfAborted()
+        console.error(`Task ${task.id} handoff could not be confirmed: ${error.message}`)
+        output.result = `${limit.message} Fax could not confirm the configured handoff.`
+      }
+    }
+  }
   const { localCommit, ...report } = output
   const acknowledgement = await api(config, 'finish', { ...claim, ...report }, signal)
   if (localCommit && acknowledgement.status === 'review') {
@@ -520,9 +566,11 @@ async function main() {
   do {
     try {
       await api(config, 'heartbeat', { device: config.device, status: 'idle', ...activePresence })
-      const { task } = await api(config, 'claim', {
-        modes: config.modes, codeProjectIds: Object.keys(config.workspaces), publishProjectIds: config.publishProjectIds,
-      })
+      const modes = Date.now() < config.planBlockedUntil
+        ? config.modes.filter(mode => mode !== 'plan') : config.modes
+      const { task } = modes.length ? await api(config, 'claim', {
+        modes, codeProjectIds: Object.keys(config.workspaces), publishProjectIds: config.publishProjectIds,
+      }) : { task: null }
       if (task) {
         const ok = await work(config, task)
         // The hub stores the runner-reported model from finish. Keep it on the next

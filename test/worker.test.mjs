@@ -304,3 +304,50 @@ console.log(JSON.stringify({ id: 1, ok: true, result: { os: 'SexOS' } }))
   assert.equal(failure.ok, false)
   assert.match(failure.result, /accept exactly status or sysinfo/)
 })
+
+test('planning provider limits transfer the full assignment to a configured backup only once', async t => {
+  const adminToken = makeToken()
+  const store = new Store(':memory:', adminToken)
+  t.after(() => store.db.close())
+  const admin = store.authenticate(adminToken)
+  const call = (action, fields = {}, me = admin) => store.execute(me, { action, ...fields })
+  const { projectId, roomId } = call('create_project', { name: 'Quota handoff' })
+  const actors = new Map()
+  for (const username of ['planner', 'backup']) {
+    const { token: credential } = call('register', { username, name: username })
+    call('role', { projectId, username, role: 'plan' })
+    actors.set(username, credential)
+  }
+  const body = 'x'.repeat(2500) + ' preserve these constraints'
+  const { tasks: [task] } = call('delegate', {
+    roomId, tasks: [{ title: 'Planning', body, agent: 'planner', mode: 'plan' }],
+  })
+  const hub = createFaxServer(store).listen(0, '127.0.0.1')
+  const provider = createServer((request, response) => {
+    request.resume()
+    response.writeHead(429, { 'retry-after': '20' }).end('untrusted provider error text')
+  }).listen(0, '127.0.0.1')
+  await Promise.all([once(hub, 'listening'), once(provider, 'listening')])
+  t.after(() => Promise.all([hub, provider].map(server => new Promise(resolve => {
+    server.close(resolve)
+    server.closeAllConnections()
+  }))))
+  await run(process.execPath, [worker, '--once'], { env: {
+    ...process.env, FAX_URL: `http://127.0.0.1:${hub.address().port}`,
+    FAX_TOKEN: actors.get('planner'), FAX_WORKER_MODES: 'plan', FAX_PLAN_PROVIDER: 'openai',
+    FAX_PLAN_BASE_URL: `http://127.0.0.1:${provider.address().port}/v1`, FAX_PLAN_MODEL: 'fixture',
+    FAX_PLAN_FALLBACKS: JSON.stringify({ [projectId]: 'backup' }),
+  } })
+  const state = call('state', { projectId })
+  const original = state.project.tasks.find(entry => entry.id === task.id)
+  assert.equal(original.status, 'interrupted')
+  assert.match(original.result, /Handed off to @backup.*HTTP 429/)
+  assert.doesNotMatch(original.result, /untrusted provider error text/)
+  const backup = store.authenticate(actors.get('backup'))
+  const replacement = call('claim', { modes: ['plan'] }, backup).task
+  assert.equal(replacement.body, body)
+  assert.throws(() => call('handoff', {
+    taskId: replacement.id, claim: replacement.claim, agent: 'planner',
+    reason: 'New rate limit', automatic: true,
+  }, backup), { status: 409 })
+})

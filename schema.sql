@@ -86,3 +86,6 @@ CREATE TABLE IF NOT EXISTS task_patch_links (
   task_id TEXT PRIMARY KEY REFERENCES tasks(id),
   artifact_id TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS automatic_handoffs (
+  task_id TEXT PRIMARY KEY REFERENCES tasks(id)
+);

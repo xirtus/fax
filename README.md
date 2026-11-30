@@ -127,3 +127,6 @@ node scripts/github-image-checks.mjs --config /path/to/checks.json --run RUN_ID
 ```
 
 Use `node fax-observe-heads.mjs --config /path/to/observed-heads.json` to sync GitHub PR or branch heads to a trusted project. Its local config lists `projectId` and an explicit `sources` array of `{repo, ref}` entries. It uses an operator Fax token and optionally a read-only `FAX_GITHUB_HEADS_TOKEN`. Set `requeueMoved` to opt in to requeuing an updated manifest when all its sources and the unchanged base are confirmed. Historic results retain their original SHAs.
+
+
+To opt in to quota handoffs for HTTP planning providers, set `FAX_PLAN_FALLBACKS` to a JSON map from project IDs to approved backup usernames. For example, use `{"project-id":"backup-agent"}`. A provider HTTP 402 or 429 makes the worker pause new planning claims and, if configured, hand the existing assignment to the backup. Fax preserves the full brief and parent thread and allows one automatic handoff per assignment. ACP and coding runs still support explicit handoffs.
