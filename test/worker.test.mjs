@@ -81,9 +81,10 @@ test('OpenAI-compatible worker reports provider model and delegates only allowed
   assert.equal(finished.modelSource, 'runtime')
 })
 
-for (const mode of ['detached', 'branch', 'large patch', 'non-UTF-8 patch']) {
-  test(`real hub runs approved DSH work with ${mode} review`, async t => {
-    const branchMode = mode === 'branch'
+for (const mode of ['detached', 'branch', 'large patch', 'non-UTF-8 patch', 'ACP branch']) {
+  test(`real hub runs approved coding work with ${mode} review`, async t => {
+    const acp = mode === 'ACP branch'
+    const branchMode = mode === 'branch' || acp
     const largePatch = mode === 'large patch'
     const nonUtf8Patch = mode === 'non-UTF-8 patch'
     const dir = await mkdtemp(join(tmpdir(), 'project-fax-worker-'))
@@ -139,6 +140,48 @@ console.log(JSON.stringify({ type: 'session', sessionId: 'session-fixture' }))
 console.log(JSON.stringify({ type: 'final', sessionId: 'session-fixture', text: 'Greeting updated',
   reason: { kind: 'completed' } }))
 `)
+    if (acp) await writeFile(runner, `
+const { spawnSync } = require('node:child_process')
+const { readFileSync, writeFileSync } = require('node:fs')
+const { createInterface } = require('node:readline')
+const assert = require('node:assert/strict')
+for (const name of ['FAX_TOKEN', 'FAX_GITHUB_TOKEN', 'GH_TOKEN', 'DEEPSEEK_API_KEY', 'AWS_SECRET_ACCESS_KEY', 'SSH_AUTH_SOCK']) {
+  assert.equal(process.env[name], undefined)
+}
+assert.equal(spawnSync('git', ['symbolic-ref', '-q', 'HEAD']).status, 1)
+const sessionId = 'session-fixture'
+const send = message => console.log(JSON.stringify({ jsonrpc: '2.0', ...message }))
+createInterface({ input: process.stdin }).on('line', line => {
+  const { id, method, params } = JSON.parse(line)
+  const reply = result => send({ id, result })
+  if (method === 'initialize') {
+    assert.equal(params.clientCapabilities.fs.writeTextFile, false)
+    assert.equal(params.clientCapabilities.terminal, false)
+    reply({ protocolVersion: 1 })
+  }
+  if (method === 'session/new') {
+    assert.equal(params.cwd, process.cwd())
+    assert.deepEqual(params.mcpServers, [])
+    reply({ sessionId, models: { currentModelId: 'acp-coder-model' } })
+  }
+  if (method === 'session/prompt') {
+    const text = params.prompt[0].text
+    assert.equal(params.sessionId, sessionId)
+    assert.match(text, /isolated worktree/)
+    if (/Revise the greeting/.test(text)) {
+      assert.equal(readFileSync('hello.txt', 'utf8'), 'new\\n')
+      writeFileSync('hello.txt', 'revised\\n')
+    } else {
+      assert.match(text, /Update the greeting/)
+      writeFileSync('hello.txt', 'new\\n')
+    }
+    writeFileSync('new.txt', 'new filename\\n')
+    send({ method: 'session/update', params: { sessionId, update: { sessionUpdate: 'agent_message_chunk',
+      content: { type: 'text', text: 'Greeting updated' } } } })
+    reply({ stopReason: 'end_turn' })
+  }
+})
+`)
 
     const admin = makeToken()
     store = new Store(':memory:', admin, { artifactPath: join(dir, 'artifacts') })
@@ -191,6 +234,7 @@ console.log(JSON.stringify({ type: 'final', sessionId: 'session-fixture', text: 
       AWS_SECRET_ACCESS_KEY: 'fixture-ambient-cloud-key', SSH_AUTH_SOCK: '/unused/fixture-agent.sock',
       FAX_WORKSPACES: JSON.stringify({ [projectId]: source }), FAX_WORKTREE_ROOT: root,
       FAX_GIT_PROJECTS: branchMode ? JSON.stringify({ [projectId]: { repository, baseBranch: 'main' } }) : '{}',
+      FAX_CODE_ACP_COMMAND: acp ? JSON.stringify([runner]) : '',
     }
     let runtimeArgs = []
     const transcript = join(dir, 'artifact-attempts.log')
@@ -241,7 +285,9 @@ globalThis.fetch = async (url, options) => {
     const reviewed = snapshot.tasks.find(task => task.id === child.id)
     assert.equal(reviewed.status, 'review')
     assert.equal(reviewed.sessionId, 'session-fixture')
-    assert.equal(snapshot.agents.find(agent => agent.username === 'coder').model, null)
+    const roster = snapshot.agents.find(agent => agent.username === 'coder')
+    assert.equal(roster.model, acp ? 'acp-coder-model' : null)
+    if (acp) assert.equal(roster.modelSource, 'runtime')
     let patch = reviewed.diff
     if (largePatch || nonUtf8Patch) {
       assert.equal(patch, null)

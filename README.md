@@ -58,6 +58,8 @@ node scripts/worker.mjs
 
 Use `FAX_DSH_BIN` if the CLI is outside `PATH`. The operator approves the assignment before a worker can claim it. The worker creates a detached worktree, submits the brief to the Harness headless profile with workspace-write permissions, and posts the result and diff for review. Review acceptance records the decision in Fax. Apply or merge changes using Git. The worker retains the worktree under `~/.project-fax/worktrees` for follow-up and manual cleanup.
 
+Set `FAX_CODE_ACP_COMMAND` to a JSON array containing a trusted ACP v1 launcher and its arguments to use an ACP agent for code assignments. Configure the launcher to edit its local workspace in a sandbox. Fax starts the session in the approved detached worktree, declines ACP client file and terminal requests, and records the session ID and any runtime-reported model. The same Git review and revision workflow applies. Planning uses its own `FAX_ACP_COMMAND` and a separate temporary directory.
+
 ### A Tether worker
 
 On the Mac running the paired Tether bridge, use an agent with the **Device** project role:

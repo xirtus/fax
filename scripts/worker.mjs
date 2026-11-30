@@ -9,7 +9,7 @@ import { Transform } from 'node:stream'
 import { pipeline } from 'node:stream/promises'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { pathToFileURL } from 'node:url'
-import { readAcpCommand, runAcpPlan } from './acp-plan.mjs'
+import { readAcpCommand, runAcp } from './acp-session.mjs'
 import { readClaudePlan, runClaudePlan } from './claude-plan.mjs'
 import { readCodexPlan, runCodexPlan } from './codex-plan.mjs'
 import { launchWorkerChild, stopWorkerChild, workerChildEnvironment } from './child-process.mjs'
@@ -129,6 +129,8 @@ function settings(env, args) {
     throw new Error('Set FAX_WORKSPACES to a JSON object mapping project IDs to absolute repository paths')
   }
   const gitPolicies = readGitPolicies(usesCheckout ? env.FAX_GIT_PROJECTS : undefined, env, workspaces)
+  const acpCode = modes.includes('code') && env.FAX_CODE_ACP_COMMAND
+    ? readAcpCommand(env.FAX_CODE_ACP_COMMAND, 'FAX_CODE_ACP_COMMAND') : null
   const publishProjectIds = [...gitPolicies].filter(([, policy]) => policy.publish && (policy.githubApp || policy.token)).map(([id]) => id)
   if (modes.includes('publish') && publishProjectIds.length === 0) {
     throw new Error('Publish mode needs a project policy with publish enabled and a GitHub App or scoped token')
@@ -153,6 +155,7 @@ function settings(env, args) {
     plan,
     fallbacks: readFallbacks(env.FAX_PLAN_FALLBACKS),
     planBlockedUntil: 0,
+    acpCode,
     dsh: env.FAX_DSH_BIN || 'dsh',
     tether: env.FAX_TETHER_BIN || 'tether-bridge',
     once: args.includes('--once'),
@@ -254,7 +257,7 @@ async function askPlan(plan, assignment, signal) {
     const prompt = `${planningInstructions}\n\nAssignment data:\n${assignment}`
     if (provider === 'codex') return runCodexPlan(run, plan, prompt, signal)
     if (provider === 'claude') return runClaudePlan(run, plan, prompt, signal)
-    return runAcpPlan(command, prompt, { env: workerChildEnvironment(), signal })
+    return runAcp(command, prompt, { env: workerChildEnvironment(), signal })
   }
   let url
   let body
@@ -453,15 +456,28 @@ async function code(config, task, signal) {
   ].join('\n')
   let reported
   try {
-    const execution = await run(config.dsh, ['headless', '--permission-mode', 'workspace-write',
-      '--approval-policy', 'never', '--json', '-'], {
-      cwd: worktree, input, signal, timeout: 30 * 60_000, env: workerChildEnvironment(deepSeekEnvironment),
-    })
-    reported = parseDsh(execution.stdout.toString('utf8'))
-    if (execution.code !== 0 || reported.final?.reason?.kind !== 'completed') {
-      const reason = reported.final?.reason?.kind ??
-        (execution.code === 0 ? 'no completed final event' : `exit status ${execution.code}`)
-      return { ok: false, sessionId: reported.sessionId, result: `DeepSeek Harness did not complete (${reason}). Review the retained worker worktree.` }
+    let summary
+    let presence = {}
+    if (config.acpCode) {
+      reported = await runAcp(config.acpCode, input, { worktree, signal, env: workerChildEnvironment() })
+      if (reported.model) presence = { model: reported.model, modelSource: 'runtime' }
+      if (reported.limit === 'credits') {
+        return { ok: false, sessionId: reported.sessionId, ...presence,
+          result: 'The ACP coding provider reports insufficient AI credits. Review the retained worker worktree.' }
+      }
+      summary = reported.text.trim() || 'The ACP agent completed the approved task.'
+    } else {
+      const execution = await run(config.dsh, ['headless', '--permission-mode', 'workspace-write',
+        '--approval-policy', 'never', '--json', '-'], {
+        cwd: worktree, input, signal, timeout: 30 * 60_000, env: workerChildEnvironment(deepSeekEnvironment),
+      })
+      reported = parseDsh(execution.stdout.toString('utf8'))
+      if (execution.code !== 0 || reported.final?.reason?.kind !== 'completed') {
+        const reason = reported.final?.reason?.kind ??
+          (execution.code === 0 ? 'no completed final event' : `exit status ${execution.code}`)
+        return { ok: false, sessionId: reported.sessionId, result: `DeepSeek Harness did not complete (${reason}). Review the retained worker worktree.` }
+      }
+      summary = reported.final.text?.trim() || 'DeepSeek Harness completed the approved task.'
     }
     let output
     if (gitRun) {
@@ -475,8 +491,7 @@ async function code(config, task, signal) {
     const localCommit = gitRun
       ? () => promoteRun(git, checkout, gitRun, task.id, metadata.headSha, AbortSignal.timeout(15_000))
       : undefined
-    const resultMetadata = { sessionId: reported.sessionId, git: metadata, localCommit }
-    let summary = reported.final.text?.trim() || 'DeepSeek Harness completed the approved task.'
+    const resultMetadata = { sessionId: reported.sessionId, git: metadata, localCommit, ...presence }
     if (metadata && metadata.headSha !== metadata.baseSha) {
       try {
         metadata.bundleArtifactId = await shareRunBundle(config, task, worktree, holder, metadata, signal)

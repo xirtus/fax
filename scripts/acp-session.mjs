@@ -8,12 +8,12 @@ const maxFrame = 256 * 1024
 const maxStream = 4 * 1024 * 1024
 const maxAnswer = 128 * 1024
 
-export function readAcpCommand(raw) {
+export function readAcpCommand(raw, setting = 'FAX_ACP_COMMAND') {
   const command = JSON.parse(raw || 'null')
   if (!Array.isArray(command) || !command.length || command.length > 32 ||
       command.some(arg => typeof arg !== 'string' || arg.length > 4096 || arg.includes('\0')) ||
       !command[0].trim()) {
-    throw new Error('FAX_ACP_COMMAND must be a JSON array containing an ACP launcher and optional arguments')
+    throw new Error(`${setting} must be a JSON array containing an ACP launcher and optional arguments`)
   }
   return command
 }
@@ -63,11 +63,11 @@ function sessionTransport(child, signal) {
       }
       send({ method: 'session/cancel', params: { sessionId } })
       send({ id, result: { outcome: { outcome: 'cancelled' } } })
-      fail(new Error('ACP planning cancelled a permission request without a one-time reject option'))
+      fail(new Error('ACP cancelled a permission request without a one-time reject option'))
       return
     }
     // Every client tool callback is unsupported. The agent never receives a file or a terminal.
-    send({ id, error: { code: -32601, message: 'Project Fax planning does not provide this client method' } })
+    send({ id, error: { code: -32601, message: 'Project Fax does not provide this ACP client method' } })
   }
 
   function receive(line) {
@@ -82,7 +82,7 @@ function sessionTransport(child, signal) {
         if (update?.sessionUpdate === 'agent_message_chunk' && update.content?.type === 'text' &&
             typeof update.content.text === 'string') {
           answer += update.content.text
-          if (answer.length > maxAnswer) throw new Error('ACP planning response exceeded its size limit')
+          if (answer.length > maxAnswer) throw new Error('ACP response exceeded its size limit')
         } else if (update?.sessionUpdate === 'config_option_update') {
           model = activeModel(update)
         }
@@ -147,10 +147,10 @@ function sessionTransport(child, signal) {
   }
 }
 
-export async function runAcpPlan(command, prompt, { env, signal }) {
-  const scoped = AbortSignal.any([signal, AbortSignal.timeout(180_000)])
+export async function runAcp(command, prompt, { env, signal, worktree }) {
+  const scoped = AbortSignal.any([signal, AbortSignal.timeout(worktree ? 30 * 60_000 : 180_000)])
   scoped.throwIfAborted()
-  const cwd = await realpath(await mkdtemp(join(tmpdir(), 'fax-acp-')))
+  const cwd = await realpath(worktree ?? await mkdtemp(join(tmpdir(), 'fax-acp-')))
   let child
   let closed
   let transport
@@ -175,7 +175,7 @@ export async function runAcpPlan(command, prompt, { env, signal }) {
       prompt: [{ type: 'text', text: prompt }],
     })
     if (completion?.stopReason !== 'end_turn') {
-      throw new Error('ACP planning ended before producing a completed turn')
+      throw new Error('ACP ended before producing a completed turn')
     }
     const result = transport.result()
     // Antigravity 1.5 reports this provider state as the sole agent message and ends the turn.
@@ -191,6 +191,6 @@ export async function runAcpPlan(command, prompt, { env, signal }) {
       if (child.exitCode === null && child.signalCode === null) stopWorkerChild(child)
       await closed
     }
-    await rm(cwd, { recursive: true, force: true })
+    if (!worktree) await rm(cwd, { recursive: true, force: true })
   }
 }
