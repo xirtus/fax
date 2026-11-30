@@ -13,6 +13,7 @@ const usage = `Project Fax x17 adapter
   fax-x17.mjs claim PROJECT
   fax-x17.mjs PROJECT LEASE status | sysinfo | screenshot
   fax-x17.mjs PROJECT LEASE ota_run RUN RELEASE_DIR
+  fax-x17.mjs PROJECT LEASE boot_run RUN
   fax-x17.mjs PROJECT LEASE ota_push RELEASE_DIR
   fax-x17.mjs PROJECT LEASE hotswap SERVER ELF
   fax-x17.mjs PROJECT LEASE restart
@@ -43,6 +44,10 @@ async function commandSpec(command, args) {
     case 'sysinfo':
     case 'screenshot':
       if (!args.length) return { method: command, params: {}, timeout: 35_000, tier: 0 };
+      break;
+    case 'boot_run':
+      if (args.length === 1) return { method: 'sysinfo', runId: requireId(args[0], 'image run'),
+        params: { boot_proof: true }, timeout: 35_000, tier: 0 };
       break;
     case 'ota_run':
     case 'ota_push': {
@@ -337,15 +342,33 @@ export async function runX17(client, { projectId, id, command, args = [], env = 
     scoped.throwIfAborted();
     if (spec.runId) {
       if (lease.buildId !== spec.runId) throw new Error('The x17 lease was issued for a different image run.');
-      releaseScratch = await mkdtemp(join(tmpdir(), 'fax-x17-release-'));
-      await stagePinnedRelease(client, projectId, spec, releaseScratch, scoped);
-      spec.params.dir = releaseScratch;
-      await confirmedStatus(bridge, caller, scoped, spec.tier);
-      scoped.throwIfAborted();
+      if (command === 'ota_run') {
+        releaseScratch = await mkdtemp(join(tmpdir(), 'fax-x17-release-'));
+        await stagePinnedRelease(client, projectId, spec, releaseScratch, scoped);
+        spec.params.dir = releaseScratch;
+        await confirmedStatus(bridge, caller, scoped, spec.tier);
+        scoped.throwIfAborted();
+      }
     }
     if (command === 'release') {
       clearInterval(timer);
       return await operation(client, 'x17_release', { ...fields, note: spec.note });
+    }
+    if (command === 'boot_run') {
+      const run = await verifyImageRun(client, projectId, spec.runId, { signal: scoped });
+      const image = await client.api({ action:'artifact_status', id:run.artifacts.bootImage }, { signal: scoped });
+      const maxSteps = Math.ceil(image.size / (1024 * 1024)) + 1;
+      for (let step = 0; step < maxSteps; step++) {
+        const { boot_image: boot } = await performCall();
+        scoped.throwIfAborted();
+        if (boot?.state === 'hashing') continue;
+        if (boot?.state !== 'ready') throw new Error('Tether did not report the running boot image.');
+        if (boot.sha256 !== image.sha256 || boot.bytes !== image.size) {
+          throw new Error('The x17 is running a different boot image.');
+        }
+        return await operation(client, 'x17_boot', { ...fields, runId:spec.runId, sha256:boot.sha256, bytes:boot.bytes });
+      }
+      throw new Error('Tether did not finish hashing the running boot image.');
     }
     const reply = await performCall();
     scoped.throwIfAborted();

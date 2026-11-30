@@ -231,10 +231,12 @@ test('OTA for an image run requires the matching lease, unchanged proof and veri
   await fax.run('release');
   const { id } = await fax.op('x17_request', { purpose:'Verify pinned run', buildId:runId, durationMinutes:5 });
   const { lease } = await claimX17(fax.operator, fax.projectId);
-  const apply = () => fax.run('ota_run', [runId, release], {
+  const forLease = (command, args) => fax.run(command, args, {
     id, env:{ ...process.env, FAX_TETHER_BIN:join(fax.dir, 'bridge.mjs'), FAX_X17_CLAIM:lease.claim },
   });
 
+  const apply = () => forLease('ota_run', [runId, release]);
+  const verifyBoot = () => forLease('boot_run', [runId]);
   await writeFile(imagePath, Buffer.alloc(image.length, 2));
   await assert.rejects(apply(), /failed its Fax digest check/);
   assert.deepEqual(await mutations(), []);
@@ -248,7 +250,21 @@ test('OTA for an image run requires the matching lease, unchanged proof and veri
   assert.notEqual(ota.params.dir, release);
   await assert.rejects(stat(ota.params.dir), { code:'ENOENT' });
 
+  await assert.rejects(verifyBoot(), /did not report the running boot image/);
+  await fax.setBridge({ result:{ boot_image:{ state:'ready', sha256:'f'.repeat(64), bytes:image.length } } });
+  await assert.rejects(verifyBoot(), /running a different boot image/);
+  assert.equal((await fax.op('image_run', { id:runId })).run.x17Boot, null);
+  await fax.setBridge({ result:{ boot_image:{ state:'ready', sha256, bytes:image.length } } });
+  const { boot } = await verifyBoot();
+  assert.equal(boot.leaseId, id);
+  assert.equal(boot.sha256, sha256);
+  assert.deepEqual((await fax.op('image_run', { id:runId })).run.x17Boot, boot);
+  assert.deepEqual((await fax.calls()).findLast(call => call.method === 'sysinfo').params, { boot_proof:true });
+  assert.deepEqual(await verifyBoot(), { boot });
+
   await fax.op('image_head', { ...source, expectedHead:source.head, head:'f'.repeat(40) });
   await assert.rejects(apply(), /current passing proof/);
   assert.equal((await mutations()).length, 1);
+  await assert.rejects(verifyBoot(), /current passing proof/);
+  assert.deepEqual((await fax.op('image_run', { id:runId })).run.x17Boot, boot);
 });

@@ -21,7 +21,7 @@ const refName = value => typeof value === 'string' && value.length <= 240 &&
 const key = ({ repo, ref }) => `${repo}:${ref}`
 const digest = text => createHash('sha256').update(text).digest('hex')
 
-export function checkPlan(run, config, { includeMoved = false } = {}) {
+export function checkPlan(run, config, { includeMoved = false, bootOnly = false } = {}) {
   if (!id(config.projectId) || !Array.isArray(config.repositories) || !config.repositories.length ||
       config.repositories.length > 100 || config.repositories.some(repo => !slug(repo))) {
     throw new Error('Configure a projectId and an allowlist of lowercase GitHub owner/repository names')
@@ -78,7 +78,27 @@ export function checkPlan(run, config, { includeMoved = false } = {}) {
   if ((run.status === 'passed') !== checks.every(check => check.body.conclusion === 'success')) {
     throw new Error('The settled run status conflicts with its proof checks')
   }
-  return { runId: run.id, moved: run.moved, checks: run.moved && !includeMoved ? [] : checks }
+  if (run.moved && !includeMoved) return { runId: run.id, moved: true, checks: [] }
+  if (!bootOnly) return { runId: run.id, moved: run.moved, checks }
+  const proof = run.x17Boot
+  if (run.status !== 'passed' || !id(proof?.leaseId) || !oid(proof?.sha256) || proof.sha256.length !== 64 ||
+      !Number.isSafeInteger(proof.bytes) || proof.bytes <= 0) {
+    throw new Error('The selected Fax image run has no verified x17 boot fingerprint')
+  }
+  const bootChecks = entries.map(entry => {
+    const fingerprint = digest(JSON.stringify([config.projectId, run.id, run.digest, entry.repo, entry.ref, entry.head, 'device-proof', 'x17-boot']))
+    const name = `Fax · x17 boot fingerprint · ${fingerprint.slice(0, 10)}`
+    const summary = [
+      `Boot image SHA-256: ${proof.sha256}`,
+      `Image size: ${proof.bytes} bytes`,
+      `Tested commit: ${entry.head}`,
+      `Manifest SHA-256: ${run.digest}`,
+      `Fax image run: ${run.id}`,
+    ].join('\n')
+    return { repository: entry.repo, body: { name, head_sha: entry.head, status: 'completed',
+      conclusion: 'success', external_id: `fax-image:${fingerprint}`, output: { title: name, summary } } }
+  })
+  return { runId: run.id, moved: run.moved, checks: bootChecks }
 }
 
 async function request(fetcher, token, path, body) {
@@ -121,8 +141,8 @@ async function existingCheck(fetcher, token, path, body) {
   throw new Error('The GitHub check-run lookup exceeded its pagination limit')
 }
 
-export async function publishImageChecks(run, config, { token, fetcher = fetch, includeMoved = false } = {}) {
-  const plan = checkPlan(run, config, { includeMoved })
+export async function publishImageChecks(run, config, { token, fetcher = fetch, includeMoved = false, bootOnly = false } = {}) {
+  const plan = checkPlan(run, config, { includeMoved, bootOnly })
   if (!plan.checks.length) return { ...plan, published: [] }
   if (typeof token !== 'string' || !/^[A-Za-z0-9_-]{1,512}$/.test(token)) {
     throw new Error('Set FAX_GITHUB_CHECKS_TOKEN to the repository-scoped GitHub Checks credential')
@@ -140,9 +160,9 @@ export async function publishImageChecks(run, config, { token, fetcher = fetch, 
 
 async function main() {
   const { values } = parseArgs({ options: { config: { type: 'string' }, run: { type: 'string' },
-    publish: { type: 'boolean' }, 'include-moved': { type: 'boolean' }, help: { type: 'boolean', short: 'h' } } })
+    publish: { type: 'boolean' }, 'boot-only': { type: 'boolean' }, 'include-moved': { type: 'boolean' }, help: { type: 'boolean', short: 'h' } } })
   if (values.help) {
-    console.log('Usage: node scripts/github-image-checks.mjs --config /abs/checks.json --run RUN-ID [--publish] [--include-moved]')
+    console.log('Usage: node scripts/github-image-checks.mjs --config /abs/checks.json --run RUN-ID [--publish] [--boot-only] [--include-moved]')
     return
   }
   if (!values.config || !isAbsolute(values.config) || !id(values.run)) {
@@ -153,9 +173,8 @@ async function main() {
   const config = JSON.parse(await readFile(values.config, 'utf8'))
   if (!id(config?.projectId)) throw new Error('Checks configuration needs an explicit projectId')
   const client = faxClient()
-  const state = await client.api({ action: 'operations', op: 'state', projectId: config.projectId })
-  const run = state?.images?.runs?.find(item => item?.id === values.run)
-  const options = { includeMoved: values['include-moved'] }
+  const { run } = await client.api({ action: 'operations', op: 'image_run', projectId: config.projectId, id: values.run })
+  const options = { includeMoved: values['include-moved'], bootOnly: values['boot-only'] }
   const result = values.publish
     ? await publishImageChecks(run, config, { ...options, token: process.env.FAX_GITHUB_CHECKS_TOKEN })
     : { dryRun: true, ...checkPlan(run, config, options) }

@@ -197,9 +197,13 @@ export function createOperationsUI({api, current, render, refreshProject, esc, b
         const downloads = Object.entries({ receipt: "Build receipt", log: "Build log", bootImage: "Unsigned boot image" })
           .filter(([kind]) => run.artifacts?.[kind])
           .map(([kind, label]) => button("download", label, "download", { id:run.artifacts[kind] })).join("");
+        const boot = run.x17Boot;
+        const bootProof = boot ? `<article class="task-card"><h3>x17 boot fingerprint matched</h3>
+          <p>Reported by @${esc(boot.owner)} · ${esc(new Date(boot.observedAt).toLocaleString())}</p>
+          <p>SHA-256 <code>${esc(boot.sha256)}</code></p></article>` : "";
         return modal(run.title, run.currentProof ? "Current proof" : imageStatus[run.status] || run.status,
           `<p class="dialog-note">Base <code>${esc(run.manifest.baseHead)}</code></p>
-          <p class="dialog-note">Manifest <code>${esc(run.digest)}</code></p><div class="task-actions">${downloads}</div><div class="image-proof">${tracks}</div>`);
+          <p class="dialog-note">Manifest <code>${esc(run.digest)}</code></p><div class="task-actions">${downloads}</div><div class="image-proof">${bootProof}${tracks}</div>`);
       }
     }
   }

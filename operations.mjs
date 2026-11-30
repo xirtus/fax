@@ -67,6 +67,14 @@ const SCHEMA = `
     artifact_id TEXT NOT NULL,
     PRIMARY KEY (run_id, kind)
   );
+  CREATE TABLE IF NOT EXISTS fax_x17_boot_proofs (
+    lease_id TEXT PRIMARY KEY REFERENCES fax_x17_requests(id),
+    run_id TEXT NOT NULL REFERENCES fax_image_runs(id),
+    image_sha256 TEXT NOT NULL,
+    image_bytes INTEGER NOT NULL,
+    observed_at INTEGER NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS fax_x17_boot_run ON fax_x17_boot_proofs(run_id, observed_at);
   CREATE INDEX IF NOT EXISTS fax_image_queue ON fax_image_runs(project_id, status);
   CREATE UNIQUE INDEX IF NOT EXISTS fax_image_queued_manifest
     ON fax_image_runs(project_id, digest) WHERE status IN ('queued', 'running');
@@ -120,6 +128,7 @@ export class Operations {
       x17_claim: this.claimX17,
       x17_renew: this.renewX17,
       x17_release: this.releaseX17,
+      x17_boot: this.recordX17Boot,
       x17_interrupt: this.interruptX17,
       x17_cancel: this.cancelX17,
       x17_reconcile: this.reconcileX17,
@@ -292,6 +301,27 @@ export class Operations {
     return { status: 'active', buildId: row.build_id, expiresAt, remainingMs: expiresAt - now, deadlineAt: row.deadline_at };
   }
 
+  recordX17Boot(me, projectId, { id, claim, runId, sha256, bytes }) {
+    const row = this.x17Request(projectId, id);
+    this.liveX17(me, row, claim);
+    this.check(row.build_id === runId, 409, 'This window was issued for a different image run.');
+    const { run } = this.getImageRun(me, projectId, { id:runId });
+    const image = run.artifacts.bootImage && this.store.artifacts?.status(me, run.artifacts.bootImage);
+    this.check(run.currentProof && image?.complete && image.sha256 === sha256 && image.size === bytes,
+      409, 'The running image does not match current passing proof.');
+    this.db.prepare('INSERT OR IGNORE INTO fax_x17_boot_proofs VALUES (?, ?, ?, ?, ?)')
+      .run(row.id, run.id, sha256, bytes, this.now());
+    return { boot: this.x17BootProof(run.id, row.id) };
+  }
+
+  x17BootProof(runId, leaseId = null) {
+    return this.db.prepare(`
+      SELECT b.lease_id AS leaseId, l.owner, b.image_sha256 AS sha256, b.image_bytes AS bytes, b.observed_at AS observedAt
+      FROM fax_x17_boot_proofs b JOIN fax_x17_requests l ON b.lease_id = l.id
+      WHERE b.run_id = ? AND (? IS NULL OR b.lease_id = ?) ORDER BY b.observed_at DESC, b.rowid DESC LIMIT 1
+    `).get(runId, leaseId, leaseId) ?? null;
+  }
+
   endX17(row, status, note) {
     this.db.prepare(`
       UPDATE fax_x17_requests SET status = ?, note = ?, claim_hash = NULL, expires_at = NULL, updated_at = ?
@@ -443,7 +473,7 @@ export class Operations {
     return {
       id: row.id, title: row.title, status: row.status, owner: row.owner, digest: row.digest,
       manifest, tracked, moved, currentProof: row.status === 'passed' && !moved,
-      results, artifacts, note: row.note, expiresAt: row.expires_at, createdAt: row.created_at, updatedAt: row.updated_at,
+      results, artifacts, x17Boot: this.x17BootProof(row.id), note: row.note, expiresAt: row.expires_at, createdAt: row.created_at, updatedAt: row.updated_at,
     };
   }
 

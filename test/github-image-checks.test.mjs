@@ -74,3 +74,22 @@ test('moved image proofs are skipped by default and cannot follow the new PR hea
     token, fetcher: () => assert.fail('Do not contact GitHub'),
   }), /repository allowlist/)
 })
+
+test('x17 fingerprint checks are separate and stay attached to the booted commit', () => {
+  const run = fixture()
+  assert.throws(() => checkPlan(run, config, { bootOnly: true }), /no verified x17/)
+  run.status = 'passed'
+  run.results[0].checks[0].passed = true
+  run.x17Boot = { leaseId: 'x17-lease-1', sha256: 'd'.repeat(64), bytes: 512 }
+  const { checks } = checkPlan(run, config, { bootOnly: true })
+  assert.equal(checks.length, 1)
+  const [{ body }] = checks
+  assert.equal(body.head_sha, tested)
+  assert.equal(body.conclusion, 'success')
+  assert.match(body.output.summary, new RegExp(run.x17Boot.sha256))
+  assert.ok(checkPlan(run, config).checks.every(item => item.body.external_id !== body.external_id))
+  run.moved = true
+  run.tracked[0].currentHead = movedTo
+  assert.deepEqual(checkPlan(run, config, { bootOnly: true }).checks, [])
+  assert.equal(checkPlan(run, config, { bootOnly: true, includeMoved: true }).checks[0].body.head_sha, tested)
+})
