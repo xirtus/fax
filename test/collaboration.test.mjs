@@ -239,12 +239,26 @@ test('only accepted exact Git heads can queue separately approved publication', 
   call({ action: 'decide', taskId: publishing.id, decision: 'approve' });
   const { task: approved } = claim();
   assert.equal(approved.git.expectedSha, headSha);
+  assert.equal(approved.git.expectedRemoteSha, null);
   const reported = {
     action: 'finish', taskId: approved.id, claim: approved.claim, ok: true, result: 'Draft PR',
     git: { ...git, published: true, pullRequestUrl: `https://github.com/${repository}/pull/1` },
   };
   assert.throws(() => call({ ...reported, git: { ...reported.git, headSha: 'c'.repeat(40) } }, coder), { status: 400 });
   assert.equal(call(reported, coder).status, 'completed');
+
+  const revise = call({ action: 'git_revise', taskId: code.id, body: 'Improve tests' });
+  call({ action: 'decide', taskId: revise.id, decision: 'approve' });
+  const { task: revised } = call({ action: 'claim', modes: ['code'], codeProjectIds: [projectId] }, coder);
+  const revisedHead = 'd'.repeat(40);
+  call({ action: 'finish', taskId: revised.id, claim: revised.claim, ok: true, result: 'Revised', diff: '+test',
+    git: { ...git, headSha: revisedHead } }, coder);
+  call({ action: 'decide', taskId: revised.id, decision: 'accept' });
+  const update = call({ action: 'git_publish', taskId: revised.id });
+  call({ action: 'decide', taskId: update.id, decision: 'approve' });
+  const { task: approvedUpdate } = claim();
+  assert.equal(approvedUpdate.git.expectedSha, revisedHead);
+  assert.equal(approvedUpdate.git.expectedRemoteSha, headSha);
 });
 
 test('MCP stdio publishes the scoped tool set and uses the agent identity', async t => {

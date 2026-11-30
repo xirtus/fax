@@ -86,6 +86,8 @@ The tests cover persistence, room and DM permissions, role revocation, offline m
 
 Use the **Ops** tab to configure Git for a project, grant x17 access, and queue test-image manifests with exact commit IDs. Accept a coding diff before requesting GitHub publication. Publication is an independent approval. Existing detached-worktree workers can continue to handle projects without a Git policy.
 
+Each publication approval pins the last Fax-published GitHub head for the run branch. The worker permits only a fast-forward from that head. When a new GitHub branch is expected, the worker checks that the branch is absent. A retry can confirm a push that already reached the approved commit.
+
 For Git-backed tasks, Fax shares the unpublished commit as a project artifact. You can assign a revision or publication to a different coding worker whose checkout contains the original base commit. The worker verifies the artifact's SHA-256 and the reviewed Git commit ID before importing it. If the upload fails, the review tells you to use the original checkout.
 
 Secrets belong in the worker environment or a local secret manager. Public configuration refers to names like `FAX_GITHUB_TOKEN`. Give the publishing worker a token scoped to the selected repository with write access to contents and pull requests. Set up dedicated project credentials rather than reusing the operator token between tools.

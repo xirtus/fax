@@ -21,13 +21,16 @@ export class ProjectGit {
         source_task_id TEXT REFERENCES tasks(id),
         published INTEGER NOT NULL DEFAULT 0,
         pull_request_url TEXT,
-        bundle_artifact_id TEXT
+        bundle_artifact_id TEXT,
+        expected_remote_sha TEXT
       );
       CREATE INDEX IF NOT EXISTS task_git_branch ON task_git(repository, run_branch);
     `);
-    if (!this.db.prepare('PRAGMA table_info(task_git)').all().some(column => column.name === 'bundle_artifact_id')) {
+    const columns = new Set(this.db.prepare('PRAGMA table_info(task_git)').all().map(column => column.name));
+    if (!columns.has('bundle_artifact_id')) {
       this.db.exec('ALTER TABLE task_git ADD COLUMN bundle_artifact_id TEXT');
     }
+    if (!columns.has('expected_remote_sha')) this.db.exec('ALTER TABLE task_git ADD COLUMN expected_remote_sha TEXT');
   }
 
   check(condition, status, message) {
@@ -77,6 +80,7 @@ export class ProjectGit {
       SELECT repository, base_branch AS baseBranch, run_branch AS runBranch, base_sha AS baseSha,
              expected_sha AS expectedSha, head_sha AS headSha, source_task_id AS sourceTaskId,
              published, pull_request_url AS pullRequestUrl, bundle_artifact_id AS bundleArtifactId,
+             expected_remote_sha AS expectedRemoteSha,
              (SELECT source.bundle_artifact_id FROM task_git source
               WHERE source.task_id = task_git.source_task_id) AS sourceBundleArtifactId
       FROM task_git WHERE task_id = ?
@@ -84,14 +88,15 @@ export class ProjectGit {
   }
 
   attach(taskId, configuration, sourceTaskId = null) {
-    const { repository, baseBranch, runBranch, baseSha, expectedSha } = configuration;
+    const { repository, baseBranch, runBranch, baseSha, expectedSha, expectedRemoteSha } = configuration;
     this.db.prepare(`
-      INSERT INTO task_git(task_id, repository, base_branch, run_branch, base_sha, expected_sha, source_task_id)
-      VALUES (?, ?, ?, ?, ?, ?, ?)
+      INSERT INTO task_git(task_id, repository, base_branch, run_branch, base_sha, expected_sha, expected_remote_sha, source_task_id)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(task_id) DO UPDATE SET
         repository = excluded.repository, base_branch = excluded.base_branch, run_branch = excluded.run_branch,
-        base_sha = excluded.base_sha, expected_sha = excluded.expected_sha, source_task_id = excluded.source_task_id
-    `).run(taskId, repository, baseBranch, runBranch, baseSha ?? null, expectedSha ?? null, sourceTaskId);
+        base_sha = excluded.base_sha, expected_sha = excluded.expected_sha,
+        expected_remote_sha = excluded.expected_remote_sha, source_task_id = excluded.source_task_id
+    `).run(taskId, repository, baseBranch, runBranch, baseSha ?? null, expectedSha ?? null, expectedRemoteSha ?? null, sourceTaskId);
   }
 
   pinInitial(projectId, taskId) {
@@ -155,13 +160,19 @@ export class ProjectGit {
         AND g.run_branch = ? AND t.status IN ('pending', 'queued', 'running')
     `).get(git.repository, git.runBranch);
     this.check(!active, 409, 'Another assignment is already active on that branch.');
+    const previous = mode === 'publish' ? this.db.prepare(`
+      SELECT g.head_sha AS head FROM task_git g JOIN tasks t ON t.id = g.task_id
+      WHERE g.repository = ? COLLATE NOCASE AND g.run_branch = ? AND g.published = 1
+      ORDER BY t.rowid DESC LIMIT 1
+    `).get(git.repository, git.runBranch) : null;
     const label = mode === 'publish' ? 'Publish' : 'Revise';
     const title = `${label} ${source.title}`.slice(0, 90);
-    const request = mode === 'publish' ? `Publish ${git.runBranch} at ${git.headSha} as a draft pull request.` : body;
+    const request = mode === 'publish' ? `Publish ${git.runBranch} at ${git.headSha} as a draft pull request. ` +
+      (previous?.head ? `Expected GitHub branch head: ${previous.head}.` : 'The GitHub branch should be new.') : body;
     const [followup] = this.store.delegate(me, {
       roomId: source.room_id, tasks: [{ title, body: request, mode: 'code', agent: agent ?? source.agent }],
     }).tasks;
-    this.attach(followup.id, { ...git, expectedSha: git.headSha }, source.id);
+    this.attach(followup.id, { ...git, expectedSha: git.headSha, expectedRemoteSha: previous?.head }, source.id);
     if (mode === 'publish') this.db.prepare("UPDATE tasks SET mode = 'publish' WHERE id = ?").run(followup.id);
     return followup;
   }

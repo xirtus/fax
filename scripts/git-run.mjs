@@ -219,6 +219,11 @@ export async function pushGitHub(git, checkout, run, secret, signal) {
     if (await commitSha(git, bare, 'FETCH_HEAD', signal) !== run.expectedSha) {
       throw new Error('The run branch changed before publication')
     }
+    const previous = run.expectedRemoteSha ?? ''
+    if (previous !== '') {
+      if (!fullSha(previous)) throw new Error('The expected GitHub branch head is invalid')
+      await git(bare, ['merge-base', '--is-ancestor', previous, run.expectedSha], signal, { env, hideError: true })
+    }
     const remote = `https://github.com/${run.repository}.git`
     const authorization = Buffer.from(`x-access-token:${secret}`).toString('base64')
     const authEnv = {
@@ -227,10 +232,11 @@ export async function pushGitHub(git, checkout, run, secret, signal) {
       GIT_CONFIG_KEY_0: `http.${remote}.extraHeader`,
       GIT_CONFIG_VALUE_0: `Authorization: Basic ${authorization}`,
     }
-    const refspec = `${run.expectedSha}:${localRef(run.runBranch)}`
+    const ref = localRef(run.runBranch)
+    const refspec = `${run.expectedSha}:${ref}`
     await git(bare, ['-c', 'protocol.allow=never', '-c', 'protocol.https.allow=always',
       '-c', 'credential.helper=', '-c', 'http.followRedirects=false',
-      'push', '--no-verify', '--no-follow-tags', '--', remote, refspec], signal, { env: authEnv, hideError: true })
+      'push', '--no-verify', '--no-follow-tags', `--force-with-lease=${ref}:${previous}`, '--', remote, refspec], signal, { env: authEnv, hideError: true })
   } finally {
     await rm(scratch, { recursive: true, force: true })
   }
@@ -242,6 +248,8 @@ export async function publishRun(git, checkout, policy, task, signal, {
   if (!policy?.publish || !(policy.githubApp || policy.token)) throw new Error('GitHub publishing is not enabled for this local project')
   if (!task.git?.expectedSha || !task.git?.baseSha) throw new Error('Publishing requires an exact reviewed commit and its original base')
   const run = await prepareRun(git, checkout, policy, task.git, signal, { restore })
+  run.expectedRemoteSha = task.git.expectedRemoteSha ?? null
+  if (run.expectedRemoteSha !== null && !fullSha(run.expectedRemoteSha)) throw new Error('The expected GitHub branch head is invalid')
   const { repository, baseBranch, baseSha, runBranch, expectedSha } = run
   if (baseSha === expectedSha) throw new Error('This run has no new commit to publish')
   const token = policy.githubApp
@@ -253,7 +261,14 @@ export async function publishRun(git, checkout, policy, task, signal, {
   const collection = `${githubApi}/repos/${repository}/pulls`
   const existing = await githubRequest(fetcher, token, `${collection}?${query}`, signal)
   if (!Array.isArray(existing) || existing.length > 1) throw new Error('GitHub returned ambiguous pull requests for this run')
-  if (existing.length) linkedDraft(existing[0], repository, baseBranch, runBranch)
+  if (existing.length) {
+    linkedDraft(existing[0], repository, baseBranch, runBranch)
+    if (!fullSha(existing[0].head.sha) || ![expectedSha, run.expectedRemoteSha].includes(existing[0].head.sha)) {
+      throw new Error('The draft PR head changed since the last Fax publication. Reconcile it before publishing.')
+    }
+  } else if (run.expectedRemoteSha !== null) {
+    throw new Error('The previously published draft PR is no longer open. Reconcile it before publishing.')
+  }
   await push(git, checkout, run, token, signal)
   const published = existing.length
     ? (await githubRequest(fetcher, token, `${collection}?${query}`, signal))[0]

@@ -140,11 +140,14 @@ test('explicit publication pushes exactly the reviewed SHA and opens one matchin
   const task = { title: 'Reviewed greeting', git: { ...repo.assignment, baseSha, expectedSha: headSha } }
   const remote = join(repo.root, 'remote.git')
   await git(repo.root, ['init', '--bare', remote], signal)
+  let outgoing = headSha
+  let expectedRemote = ''
   const demoGit = async (cwd, args, abort, options) => {
     if (!args.includes('push')) return git(cwd, args, abort, options)
     assert.equal(args.includes('--force'), false)
-    assert.equal(args[args.indexOf('push') + 4], `https://github.com/${repository}.git`)
-    assert.equal(args.at(-1), `${headSha}:${ref}`)
+    assert.equal(args.at(-2), `https://github.com/${repository}.git`)
+    assert.equal(args.at(-1), `${outgoing}:${ref}`)
+    assert.ok(args.includes(`--force-with-lease=${ref}:${expectedRemote}`))
     assert.equal(args.some(arg => arg.includes(credential)), false)
     assert.equal(options.env.GIT_CONFIG_KEY_0, `http.https://github.com/${repository}.git.extraHeader`)
     assert.equal(options.env.GIT_CONFIG_VALUE_0, `Authorization: Basic ${Buffer.from(`x-access-token:${credential}`).toString('base64')}`)
@@ -156,6 +159,7 @@ test('explicit publication pushes exactly the reviewed SHA and opens one matchin
   let posted
   let posts = 0
   let pushes = 0
+  let refreshDraftHead = false
   const fetcher = async (href, options) => {
     const url = new URL(href)
     assert.equal(url.origin, 'https://api.github.com')
@@ -176,6 +180,7 @@ test('explicit publication pushes exactly the reviewed SHA and opens one matchin
       return Response.json(posted)
     }
     assert.equal(url.searchParams.get('head'), `example:${branch}`)
+    if (posted && refreshDraftHead) posted.head.sha = (await git(remote, ['rev-parse', ref], signal)).trim()
     return Response.json(posted ? [posted] : [])
   }
   const push = async (git, checkout, run, token, signal) => {
@@ -191,4 +196,20 @@ test('explicit publication pushes exactly the reviewed SHA and opens one matchin
   await assert.rejects(publishRun(git, repo.checkout, repo.policy, task, signal, { fetcher, push }),
     /matching draft pull request/)
   assert.equal(pushes, 2)
+  posted.draft = true
+
+  const second = await edit(repo, task.git, 'second', 'reviewed revision\n')
+  outgoing = second.metadata.headSha
+  expectedRemote = headSha
+  const revision = { ...task, git: { ...task.git, expectedSha: outgoing, expectedRemoteSha: headSha } }
+  // The API still reports the original PR head, but another writer reset the Git ref.
+  await git(remote, ['update-ref', ref, baseSha, headSha], signal)
+  await assert.rejects(publishRun(git, repo.checkout, repo.policy, revision, signal, { fetcher, push }), /stale info/)
+  assert.equal((await git(remote, ['rev-parse', ref], signal)).trim(), baseSha)
+  await git(remote, ['update-ref', ref, headSha, baseSha], signal)
+  refreshDraftHead = true
+  const updated = await publishRun(git, repo.checkout, repo.policy, revision, signal, { fetcher, push })
+  assert.equal(updated.headSha, outgoing)
+  assert.equal(updated.pullRequestUrl, firstPublication.pullRequestUrl)
+  assert.equal(posts, 1)
 })
