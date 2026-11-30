@@ -1,0 +1,24 @@
+[package]
+name = "project-fax"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-only"
+
+[workspace]
+
+[[bin]]
+name = "project-fax"
+path = "src/main.rs"
+
+[dependencies]
+sex-app = { path = "sexos-sdk/crates/sex-app" }
+sex-fetch = { path = "sexos-sdk/crates/sex-fetch" }
+sex-font = { path = "sexos-sdk/crates/sex-font" }
+sex-pdx = { path = "sexos-sdk/crates/sex-pdx" }
+sex-theme = { path = "sexos-sdk/crates/sex-theme" }
+serde = { version = "1", default-features = false, features = ["alloc", "derive"] }
+serde_json = { version = "1", default-features = false, features = ["alloc"] }
+zeroize = { version = "=1.9.1", default-features = false, features = ["alloc"] }
+
+[profile.release]
+strip = "symbols"

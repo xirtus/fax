@@ -1,11 +1,15 @@
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
+import { ArtifactStore } from './artifacts.mjs';
+import { SerialLogs } from './serial-logs.mjs';
+import { ProjectGit } from './project-git.mjs';
+import { Operations } from './operations.mjs';
 
 const PRESENCE_MS = 45_000;
 const LEASE_MS = 90_000;
 const ROLES = ['chat', 'plan', 'code', 'device'];
-const REQUIRED_ROLE = new Map([['plan', 'plan'], ['code', 'code'], ['device', 'device']]);
+const REQUIRED_ROLE = new Map([['plan', 'plan'], ['code', 'code'], ['device', 'device'], ['publish', 'code']]);
 const hash = value => createHash('sha256').update(value).digest('hex');
 export const token = () => randomBytes(32).toString('base64url');
 
@@ -31,11 +35,17 @@ const canRun = (role, mode) => REQUIRED_ROLE.has(mode)
   && ROLES.indexOf(role) >= ROLES.indexOf(REQUIRED_ROLE.get(mode));
 
 export class Store {
-  constructor(path, adminToken, { now = Date.now } = {}) {
+  constructor(path, adminToken, { now = Date.now, artifactPath } = {}) {
     this.db = new DatabaseSync(path);
     this.db.exec(readFileSync(new URL('./schema.sql', import.meta.url), 'utf8'));
     this.adminHash = Buffer.from(hash(adminToken));
     this.now = now;
+    this.artifacts = artifactPath && new ArtifactStore(artifactPath, {
+      authorize: (me, projectId) => this.projectRole(me, projectId), now,
+    });
+    this.logs = new SerialLogs(this, RequestError);
+    this.git = new ProjectGit(this, RequestError);
+    this.operations = new Operations(this, RequestError);
   }
 
   authenticate(secret) {
@@ -43,8 +53,14 @@ export class Store {
     const digest = hash(secret);
     if (timingSafeEqual(Buffer.from(digest), this.adminHash)) return { username: 'operator', admin: true };
     const agent = this.db.prepare('SELECT username FROM agents WHERE token_hash = ?').get(digest);
-    check(agent, 401, 'Access token is invalid.');
-    return { username: agent.username, admin: false };
+    if (agent) return { username: agent.username, admin: false };
+    const grant = this.db.prepare(`
+      SELECT id, username, project_id AS projectId, role, expires_at AS expiresAt
+      FROM access_grants WHERE token_hash = ? AND revoked_at IS NULL AND expires_at > ?
+    `).get(digest, this.now());
+    check(grant, 401, 'Access token is invalid, expired or revoked.');
+    const { username, ...scope } = grant;
+    return { username, admin: false, scope };
   }
 
   execute(me, request) {
@@ -53,6 +69,12 @@ export class Store {
       dm: this.dm, post: this.post, register: this.register, role: this.setRole,
       heartbeat: this.heartbeat, claim: this.claim, delegate: this.delegate,
       finish: this.finish, decide: this.decide,
+      log_create: this.logAction, log_list: this.logAction, log_append: this.logAction,
+      log_read: this.logAction, log_search: this.logAction,
+      git_config: this.gitConfig, git_revise: this.gitRevise, git_publish: this.gitPublish,
+      operations: this.operation, decide_batch: this.decideBatch,
+      grant_issue: this.issueGrant, grant_revoke: this.revokeGrant,
+      grant_list: this.listGrants, audit_list: this.listAudit, handoff: this.handoff,
     };
     check(request && typeof request === 'object' && typeof request.action === 'string'
       && Object.hasOwn(operations, request.action),
@@ -69,6 +91,112 @@ export class Store {
     }
   }
 
+  operation(me, request) {
+    const result = this.operations.execute(me, request);
+    if (!result.existing && !['state', 'x17_renew', 'image_renew'].includes(request.op)
+      && (request.op !== 'x17_claim' || result.lease)
+      && (request.op !== 'image_claim' || result.run)) {
+      const target = result.id ?? result.lease?.id ?? result.run?.id ?? request.id ?? request.username;
+      this.audit(me, request.op, request.projectId, typeof target === 'string' ? target.slice(0, 200) : null);
+    }
+    return result;
+  }
+
+  logAction(me, request) {
+    return this.logs.execute(me, request);
+  }
+
+  gitConfig(me, request) {
+    const result = this.git.config(me, request);
+    this.audit(me, 'git_config', request.projectId, request.repository ?? null);
+    return result;
+  }
+
+  gitRevise(me, request) {
+    const result = this.git.followup(me, request, 'code');
+    this.audit(me, 'git_revise', this.getTask(result.id).project_id, result.id);
+    return result;
+  }
+
+  gitPublish(me, request) {
+    const result = this.git.followup(me, request, 'publish');
+    this.audit(me, 'git_publish', this.getTask(result.id).project_id, result.id);
+    return result;
+  }
+
+  audit(me, action, projectId, target) {
+    this.db.prepare('INSERT INTO access_audit VALUES (?, ?, ?, ?, ?, ?)')
+      .run(randomUUID(), me.username, action, projectId, target, this.now());
+  }
+
+  listAudit(me, { projectId }) {
+    this.requireAdmin(me);
+    this.projectRole(me, text(projectId, 'Project ID', 80));
+    return { events: this.db.prepare(`
+      SELECT actor, action, target, at FROM access_audit WHERE project_id = ? ORDER BY rowid DESC LIMIT 500
+    `).all(projectId) };
+  }
+
+  issueGrant(me, { projectId, username, role, ttlSeconds }) {
+    this.requireAdmin(me);
+    this.projectRole(me, text(projectId, 'Project ID', 80));
+    const agent = text(username, 'Username', 40);
+    const membership = this.projectRole({ username: agent }, projectId);
+    check(ROLES.includes(role) && ROLES.indexOf(role) <= ROLES.indexOf(membership),
+      403, 'A grant cannot exceed the agent’s project role.');
+    check(Number.isSafeInteger(ttlSeconds) && ttlSeconds >= 60 && ttlSeconds <= 86_400,
+      400, 'Grant duration can be 60 to 86,400 seconds.');
+    const secret = token();
+    const id = randomUUID();
+    const now = this.now();
+    const expiresAt = now + ttlSeconds * 1000;
+    this.db.prepare('INSERT INTO access_grants VALUES (?, ?, ?, ?, ?, ?, ?, NULL)')
+      .run(id, hash(secret), projectId, agent, role, now, expiresAt);
+    this.audit(me, 'grant_issue', projectId, id);
+    return { id, token: secret, expiresAt };
+  }
+
+  listGrants(me, { projectId }) {
+    this.requireAdmin(me);
+    this.projectRole(me, text(projectId, 'Project ID', 80));
+    return { grants: this.db.prepare(`
+      SELECT id, username, role, issued_at AS issuedAt, expires_at AS expiresAt,
+        revoked_at AS revokedAt FROM access_grants WHERE project_id = ?
+      ORDER BY rowid DESC LIMIT 200
+    `).all(projectId) };
+  }
+
+  revokeGrant(me, { id }) {
+    this.requireAdmin(me);
+    const grant = this.db.prepare('SELECT project_id FROM access_grants WHERE id = ?').get(text(id, 'Grant ID', 80));
+    check(grant, 404, 'Grant is unavailable.');
+    this.db.prepare('UPDATE access_grants SET revoked_at = COALESCE(revoked_at, ?) WHERE id = ?').run(this.now(), id);
+    this.audit(me, 'grant_revoke', grant.project_id, id);
+    return {};
+  }
+
+  handoff(me, { taskId, claim, agent, reason, body }) {
+    const source = me.admin ? this.getTask(taskId) : this.liveClaim(me, taskId, claim);
+    check(['plan', 'code'].includes(source.mode) && ['queued', 'running', 'failed', 'interrupted'].includes(source.status),
+      409, 'Choose an open or interrupted planning or coding task.');
+    const assignee = text(agent, 'Replacement', 40);
+    check(assignee !== source.agent, 400, 'Choose a different agent.');
+    const note = text(reason, 'Handoff reason', 250);
+    const brief = text(body, 'Continuing instructions', 6500, true);
+    // New assignments use the same project credentials and approval path as normal dispatch.
+    const [next] = this.delegate({ username: me.username, admin: true }, {
+      roomId: source.room_id,
+      tasks: [{ title: `Continue ${source.title}`.slice(0, 90), agent: assignee, mode: source.mode,
+        body: [source.body.slice(0, 1000), `Handoff from @${source.agent}. ${note}`, brief].filter(Boolean).join('\n\n') }],
+    }).tasks;
+    if (['queued', 'running'].includes(source.status)) {
+      this.endTask(source, 'interrupted', `Handed off to @${assignee}. ${note}`, me.username);
+    }
+    this.addMessage(source.room_id, me.username, `@${assignee} is taking the next assignment. ${note}`, next.id);
+    this.audit(me, 'handoff', source.project_id, next.id);
+    return next;
+  }
+
   requireAdmin(me) {
     check(me.admin, 403, 'Only the operator can perform this action.');
   }
@@ -81,10 +209,16 @@ export class Store {
     const exists = this.db.prepare('SELECT id FROM projects WHERE id = ?').get(project);
     check(exists, 404, 'Project is unavailable.');
     if (me.admin) return 'device';
+    if (me.scope) {
+      check(me.scope.projectId === project, 404, 'Project is unavailable.');
+      const current = this.db.prepare('SELECT 1 FROM access_grants WHERE id = ? AND revoked_at IS NULL AND expires_at > ?')
+        .get(me.scope.id, this.now());
+      check(current, 401, 'Access grant is expired or revoked.');
+    }
     const member = this.db.prepare('SELECT role FROM members WHERE project_id = ? AND username = ?')
       .get(project, me.username);
     check(member, 404, 'Project is unavailable.');
-    return member.role;
+    return me.scope ? ROLES[Math.min(ROLES.indexOf(member.role), ROLES.indexOf(me.scope.role))] : member.role;
   }
 
   roomAccess(me, id) {
@@ -138,17 +272,23 @@ export class Store {
           SELECT id FROM tasks WHERE project_id = ? ORDER BY rowid DESC LIMIT 100
         )
       ) ORDER BY rowid DESC
-    `).all(projectId, roomId, projectId);
+    `).all(projectId, roomId, projectId).map(task => ({
+      ...task, git: this.git.task(task.id),
+      diffArtifactId: this.db.prepare('SELECT artifact_id FROM task_patch_links WHERE task_id = ?').get(task.id)?.artifact_id ?? null,
+    }));
   }
 
   messages(roomId, limit = 200) {
     return this.db.prepare(`
-      SELECT id, author, body, created_at AS createdAt, task_id AS taskId FROM messages
-      WHERE room_id = ? ORDER BY rowid DESC LIMIT ?
+      SELECT m.id, m.author, m.body, m.created_at AS createdAt, m.task_id AS taskId,
+             a.artifact_id AS artifactId
+      FROM messages m LEFT JOIN message_artifacts a ON m.id = a.message_id
+      WHERE m.room_id = ? ORDER BY m.rowid DESC LIMIT ?
     `).all(roomId, limit).reverse();
   }
 
-  state(me, { projectId, roomId }) {
+  state(me, { projectId, roomId, view }) {
+    const chatOnly = view === "chat";
     const projects = me.admin
       ? this.db.prepare('SELECT * FROM projects ORDER BY rowid').all()
       : this.db.prepare(`
@@ -158,19 +298,24 @@ export class Store {
     let project = null;
     let room = null;
     let messages = [];
-    const directory = me.admin
+    const directory = me.admin && !chatOnly
       ? this.db.prepare("SELECT username, name FROM agents WHERE username <> 'operator' ORDER BY name").all()
       : [];
     if (projectId != null) this.projectRole(me, text(projectId, 'Project ID', 80));
-    const picked = projectId ? projects.find(item => item.id === projectId) : projects[0];
+    const visibleProjects = me.scope ? projects.filter(item => item.id === me.scope.projectId) : projects;
+    const picked = projectId ? visibleProjects.find(item => item.id === projectId) : visibleProjects[0];
     if (picked) {
       const rooms = this.listRooms(me, picked.id);
       room = roomId == null ? rooms[0] : rooms.find(item => item.id === roomId);
       check(room, 404, 'Room is unavailable.');
-      project = { ...picked, rooms, agents: this.roster(picked.id), tasks: this.taskView(picked.id, room.id) };
-      messages = this.messages(room.id);
+      project = { ...picked, git: this.git.settings(picked.id), rooms, agents: this.roster(picked.id), tasks: chatOnly ? [] : this.taskView(picked.id, room.id) };
+      messages = chatOnly
+        ? this.messages(room.id, 40).map(message => ({
+            ...message, body: message.body.length > 4000 ? `${message.body.slice(0, 4000)}…` : message.body,
+          }))
+        : this.messages(room.id);
     }
-    return { me, projects, project, room, messages, directory };
+    return { me, projects: visibleProjects, project, room, messages, directory };
   }
 
   createProject(me, { name, description }) {
@@ -225,9 +370,17 @@ export class Store {
     return id;
   }
 
-  post(me, { roomId, body }) {
-    this.roomAccess(me, text(roomId, 'Room ID', 80));
-    return { id: this.addMessage(roomId, me.username, text(body, 'Message', 20_000)) };
+  post(me, { roomId, body, artifactId }) {
+    const room = this.roomAccess(me, text(roomId, 'Room ID', 80));
+    if (artifactId != null) {
+      check(room.kind !== 'dm', 400, 'Choose a shared room for a project artifact.');
+      check(this.artifacts, 404, 'Artifact storage is unavailable.');
+      const artifact = this.artifacts.status(me, text(artifactId, 'Artifact ID', 80));
+      check(artifact.complete && artifact.projectId === room.project_id, 404, 'Artifact is unavailable in this room.');
+    }
+    const id = this.addMessage(roomId, me.username, text(body, 'Message', 20_000, artifactId != null) ?? '');
+    if (artifactId != null) this.db.prepare('INSERT INTO message_artifacts VALUES (?, ?)').run(id, artifactId);
+    return { id };
   }
 
   register(me, { username, name }) {
@@ -250,11 +403,14 @@ export class Store {
       404, 'Agent is unavailable.');
     if (role === 'remove') {
       this.db.prepare('DELETE FROM members WHERE project_id = ? AND username = ?').run(projectId, agent);
+      this.db.prepare('UPDATE access_grants SET revoked_at = ? WHERE project_id = ? AND username = ? AND revoked_at IS NULL')
+        .run(this.now(), projectId, agent);
     } else {
       this.db.prepare(`
         INSERT INTO members VALUES (?, ?, ?) ON CONFLICT(project_id, username) DO UPDATE SET role = excluded.role
       `).run(projectId, agent, role);
     }
+    this.audit(me, 'project_role', projectId, agent);
     const active = this.db.prepare(`
       SELECT * FROM tasks WHERE project_id = ? AND agent = ? AND status IN ('pending', 'queued', 'running')
     `).all(projectId, agent);
@@ -330,12 +486,14 @@ export class Store {
     return {};
   }
 
-  claim(me, { modes, codeProjectIds }) {
+  claim(me, { modes, codeProjectIds, publishProjectIds = [] }) {
     this.requireWorker(me);
     check(Array.isArray(modes) && modes.length > 0 && modes.length <= REQUIRED_ROLE.size
       && modes.every(mode => REQUIRED_ROLE.has(mode)), 400, 'Advertise a supported worker mode.');
     check(codeProjectIds == null || (Array.isArray(codeProjectIds) && codeProjectIds.length <= 100
       && codeProjectIds.every(id => typeof id === 'string' && id.length <= 80)), 400, 'Provide valid coding project IDs.');
+    check(Array.isArray(publishProjectIds) && publishProjectIds.length <= 100
+      && publishProjectIds.every(id => typeof id === 'string' && id.length <= 80), 400, 'Provide valid publishing project IDs.');
     if (this.db.prepare("SELECT 1 FROM tasks WHERE agent = ? AND status = 'running'").get(me.username)) {
       return { task: null };
     }
@@ -345,7 +503,10 @@ export class Store {
       JOIN rooms r ON r.id = t.room_id
       WHERE t.agent = ? AND t.status = 'queued' ORDER BY t.rowid
     `).all(me.username).find(row => modes.includes(row.mode) && canRun(row.role, row.mode)
-      && (row.mode !== 'code' || codeProjectIds == null || codeProjectIds.includes(row.project_id)));
+      && (!me.scope || (me.scope.projectId === row.project_id && canRun(me.scope.role, row.mode)))
+      && (row.mode !== 'code' || codeProjectIds == null || codeProjectIds.includes(row.project_id))
+      && (row.mode !== 'publish' || publishProjectIds.includes(row.project_id))
+      && this.git.canClaim(row.id));
     if (!task) return { task: null };
     const secret = token();
     this.db.prepare("UPDATE tasks SET status = 'running', claim = ?, expires = ? WHERE id = ?")
@@ -357,6 +518,7 @@ export class Store {
     return { task: {
       id: task.id, claim: secret, projectId: task.project_id, roomId: task.room_id, title: task.title,
       body: task.body, agent: task.agent, mode: task.mode, parentTaskId: task.parent_task_id, context,
+      git: this.git.task(task.id),
       roster: this.roster(task.project_id)
         .map(({ username, role, online, model }) => ({ username, role, online, model })),
     } };
@@ -384,6 +546,7 @@ export class Store {
     const output = tasks.map(candidate => {
       check(candidate && typeof candidate === 'object', 400, 'Provide a valid task.');
       const { title, body, agent, mode } = candidate;
+      check(mode !== 'publish', 400, 'Request publication from an accepted coding result.');
       const assignee = text(agent, 'Assignee', 40);
       const taskTitle = text(title, 'Task title', 90);
       const brief = text(body, 'Task brief', 8000);
@@ -399,6 +562,7 @@ export class Store {
         INSERT INTO tasks(id, project_id, room_id, parent_task_id, title, body, agent, creator, mode, status)
         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `).run(id, room.project_id, taskRoom, parentTaskId ?? null, taskTitle, brief, assignee, me.username, mode, status);
+      if (mode === 'code') this.git.pinInitial(room.project_id, id);
       this.addMessage(roomId, me.username, `${taskTitle} · @${assignee} · ${status === 'pending' ? 'needs approval' : 'queued'}`, id);
       this.addMessage(taskRoom, me.username, brief, id);
       return { id, roomId: taskRoom };
@@ -406,7 +570,7 @@ export class Store {
     return { tasks: output };
   }
 
-  finish(me, { taskId, claim, ok, result, diff, sessionId, ...metadata }) {
+  finish(me, { taskId, claim, ok, result, diff, diffArtifactId, sessionId, git, ...metadata }) {
     const task = this.liveClaim(me, taskId, claim);
     check(typeof ok === 'boolean', 400, 'Report whether the task succeeded.');
     const [model, modelSource] = this.modelFields(metadata);
@@ -417,9 +581,31 @@ export class Store {
       this.db.prepare('UPDATE agents SET model = ?, model_source = ?, seen = ? WHERE username = ?')
         .run(model, modelSource, this.now(), me.username);
     }
+    if (diffArtifactId != null) {
+      check(task.mode === 'code' && diff == null && this.artifacts,
+        400, 'Provide one patch artifact for a coding task.');
+      const patch = this.artifacts.status(me, text(diffArtifactId, 'Artifact ID', 80));
+      check(patch.complete && patch.projectId === task.project_id && patch.uploadedBy === me.username,
+        404, 'Patch artifact is unavailable for this task.');
+      this.db.prepare('INSERT INTO task_patch_links VALUES (?, ?)').run(task.id, patch.id);
+    }
+    this.git.finish(task, ok, git);
     const status = !ok ? 'failed' : task.mode === 'code' ? 'review' : 'completed';
     this.endTask(task, status, report, me.username, diff ?? null, text(sessionId, 'Session ID', 180, true));
     return { status };
+  }
+
+  decideBatch(me, { decisions }) {
+    this.requireAdmin(me);
+    check(Array.isArray(decisions) && decisions.length >= 1 && decisions.length <= 20,
+      400, 'Provide one to 20 decisions.');
+    const seen = new Set();
+    const results = decisions.map(item => {
+      check(item && typeof item === 'object' && !seen.has(item.taskId), 400, 'Provide one decision per task.');
+      seen.add(item.taskId);
+      return { taskId: item.taskId, ...this.decide(me, item) };
+    });
+    return { results };
   }
 
   decide(me, { taskId, decision }) {
@@ -430,17 +616,21 @@ export class Store {
       check(canRun(role, task.mode), 403, 'The assignee no longer has access.');
       this.db.prepare("UPDATE tasks SET status = 'queued' WHERE id = ?").run(task.id);
       this.addMessage(task.room_id, me.username, 'Approved. The worker can now claim this task.', task.id);
+      this.audit(me, 'task_approve', task.project_id, task.id);
       return { status: 'queued' };
     }
     if (decision === 'accept' && task.status === 'review') {
-      check(task.diff !== null, 409, 'The patch is unavailable in Fax. Inspect the retained worker worktree.');
+      const patch = this.db.prepare('SELECT artifact_id FROM task_patch_links WHERE task_id = ?').get(task.id);
+      check(task.diff !== null || patch, 409, 'The patch is unavailable in Fax. Inspect the retained worker worktree.');
       this.db.prepare("UPDATE tasks SET status = 'completed' WHERE id = ?").run(task.id);
       this.addMessage(task.room_id, me.username, 'Review accepted.', task.id);
+      this.audit(me, 'task_accept', task.project_id, task.id);
       return { status: 'completed' };
     }
     if (decision === 'reject' && ['pending', 'review'].includes(task.status)) {
       this.db.prepare("UPDATE tasks SET status = 'rejected' WHERE id = ?").run(task.id);
       this.addMessage(task.room_id, me.username, task.status === 'review' ? 'Review rejected.' : 'Request rejected.', task.id);
+      this.audit(me, 'task_reject', task.project_id, task.id);
       return { status: 'rejected' };
     }
     throw new RequestError(409, 'That decision does not apply to the task’s current state.');

@@ -7,7 +7,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
 import { promisify } from 'node:util'
-import { fileURLToPath } from 'node:url'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 
 import { createFaxServer } from '../server.mjs'
 import { Store, token as makeToken } from '../store.mjs'
@@ -81,106 +81,214 @@ test('OpenAI-compatible worker reports provider model and delegates only allowed
   assert.equal(finished.modelSource, 'runtime')
 })
 
-test('real hub fans a plan into approved DSH worktree changes and accepts the reviewed patch', async t => {
-  const dir = await mkdtemp(join(tmpdir(), 'project-fax-worker-'))
-  t.after(async () => rm(dir, { recursive: true, force: true }))
-  const source = join(dir, 'source')
-  const runner = join(dir, 'dsh')
-  const root = join(dir, 'worktrees')
-  await mkdir(source)
-  await run('git', ['init', '-q'], { cwd: source })
-  await writeFile(join(source, 'hello.txt'), 'old\n')
-  await run('git', ['add', '.'], { cwd: source })
-  await run('git', ['-c', 'user.name=Fax Test', '-c', 'user.email=fax@example.invalid', 'commit', '-qm', 'fixture'],
-    { cwd: source })
-  await writeFile(runner, `#!/bin/sh
-set -eu
-test -z "\${FAX_TOKEN:-}"
-test "$*" = 'headless --permission-mode workspace-write --approval-policy never --json -'
-grep -q 'Update the greeting'
-printf 'new\\n' > hello.txt
-printf 'new filename\\n' > new.txt
-printf '%s\\n' '{"type":"session","sessionId":"session-fixture"}'
-printf '%s\\n' '{"type":"final","sessionId":"session-fixture","text":"Greeting updated","reason":{"kind":"completed"}}'
-`, { mode: 0o700 })
+for (const mode of ['detached', 'branch', 'large patch', 'non-UTF-8 patch']) {
+  test(`real hub runs approved DSH work with ${mode} review`, async t => {
+    const branchMode = mode === 'branch'
+    const largePatch = mode === 'large patch'
+    const nonUtf8Patch = mode === 'non-UTF-8 patch'
+    const dir = await mkdtemp(join(tmpdir(), 'project-fax-worker-'))
+    t.after(async () => rm(dir, { recursive: true, force: true }))
+    const source = join(dir, 'source')
+    const runner = join(dir, 'dsh.cjs')
+    const root = join(dir, 'worktrees')
+    await mkdir(source)
+    await run('git', ['init', '-qb', 'main'], { cwd: source })
+    await run('git', ['config', 'core.autocrlf', 'false'], { cwd: source })
+    const repository = 'fixture/fax-project'
+    await run('git', ['remote', 'add', 'origin', `https://github.com/${repository}.git`], { cwd: source })
+    await writeFile(join(source, 'hello.txt'), 'old\n')
+    await run('git', ['add', '.'], { cwd: source })
+    await run('git', ['-c', 'user.name=Fax Test', '-c', 'user.email=fax@example.invalid', 'commit', '-qm', 'fixture'],
+      { cwd: source })
+    await writeFile(runner, `
+const { readFileSync, writeFileSync } = require('node:fs')
+const assert = require('node:assert/strict')
+assert.equal(process.env.FAX_TOKEN, undefined)
+assert.equal(process.env.FAX_GITHUB_TOKEN, undefined)
+assert.equal(process.env.GH_TOKEN, undefined)
+assert.equal(process.env.AWS_SECRET_ACCESS_KEY, undefined)
+assert.equal(process.env.SSH_AUTH_SOCK, undefined)
+assert.equal(process.env.DEEPSEEK_API_KEY, 'fixture-provider-key')
+assert.deepEqual(process.argv.slice(2), [
+  'headless', '--permission-mode', 'workspace-write', '--approval-policy', 'never', '--json', '-',
+])
+const task = readFileSync(0, 'utf8')
+if (/Revise the greeting/.test(task)) {
+  assert.equal(readFileSync('hello.txt', 'utf8'), 'new\\n')
+  writeFileSync('hello.txt', 'revised\\n')
+} else {
+  assert.match(task, /Update the greeting/)
+  writeFileSync('hello.txt', 'new\\n')
+}
+writeFileSync('new.txt', 'new filename\\n')
+if (/large fixture/.test(task)) writeFileSync('large.txt', 'a'.repeat(650000) + '\\n')
+if (/encoding fixture/.test(task)) writeFileSync('latin.txt', Buffer.from([0x65, 0xe9, 0x0a]))
+console.log(JSON.stringify({ type: 'session', sessionId: 'session-fixture' }))
+console.log(JSON.stringify({ type: 'final', sessionId: 'session-fixture', text: 'Greeting updated',
+  reason: { kind: 'completed' } }))
+`)
 
-  const admin = makeToken()
-  const store = new Store(':memory:', admin)
-  t.after(() => store.db.close())
-  const hub = createFaxServer(store)
-  hub.listen(0, '127.0.0.1')
-  await once(hub, 'listening')
-  t.after(() => new Promise(resolve => {
-    hub.close(resolve)
-    hub.closeAllConnections()
-  }))
-  const hubUrl = `http://127.0.0.1:${hub.address().port}`
-  const call = async (action, fields = {}) => {
-    const response = await fetch(`${hubUrl}/api`, {
-      method: 'POST',
-      headers: { 'content-type': 'application/json', authorization: `Bearer ${admin}` },
-      body: JSON.stringify({ action, ...fields }),
+    const admin = makeToken()
+    const store = new Store(':memory:', admin, { artifactPath: join(dir, 'artifacts') })
+    t.after(() => {
+      store.artifacts.close()
+      store.db.close()
     })
-    const body = await response.json()
-    assert.equal(response.status, 200, JSON.stringify(body))
-    return body
-  }
-  const { projectId, roomId } = await call('create_project', { name: 'Fixture project' })
-  const planner = await call('register', { username: 'planner', name: 'Planner' })
-  const coder = await call('register', { username: 'coder', name: 'Coder' })
-  await call('role', { projectId, username: 'planner', role: 'plan' })
-  await call('role', { projectId, username: 'coder', role: 'code' })
-  const { tasks: [parent] } = await call('delegate', { roomId, tasks: [{
-    title: 'Split greeting work', body: 'Delegate the greeting implementation to the coder.',
-    agent: 'planner', mode: 'plan',
-  }] })
-  const provider = await fixture(t, null, {
-    model: 'observed-provider-model',
-    choices: [{ message: { content: JSON.stringify({
-      result: 'Proposed one implementation thread.',
-      tasks: [{ title: 'Implement greeting', body: 'Update the greeting', agent: 'coder', mode: 'code' }],
-    }) } }],
-  })
-  await run(process.execPath, [worker, '--once'], {
-    env: { ...process.env, FAX_URL: hubUrl, FAX_TOKEN: planner.token, FAX_WORKER_MODES: 'plan',
-      FAX_PLAN_PROVIDER: 'openai', FAX_PLAN_BASE_URL: `${provider.base}/v1`, FAX_PLAN_MODEL: 'alias' },
-  })
-  let snapshot = (await call('state', { projectId })).project
-  assert.equal(snapshot.tasks.find(task => task.id === parent.id).status, 'completed')
-  const child = snapshot.tasks.find(task => task.parentTaskId === parent.id)
-  assert.equal(child.status, 'pending')
-  assert.equal(snapshot.agents.find(agent => agent.username === 'planner').model, 'observed-provider-model')
+    const hub = createFaxServer(store)
+    hub.listen(0, '127.0.0.1')
+    await once(hub, 'listening')
+    t.after(() => new Promise(resolve => {
+      hub.close(resolve)
+      hub.closeAllConnections()
+    }))
+    const hubUrl = `http://127.0.0.1:${hub.address().port}`
+    const call = async (action, fields = {}) => {
+      const response = await fetch(`${hubUrl}/api`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', authorization: `Bearer ${admin}` },
+        body: JSON.stringify({ action, ...fields }),
+      })
+      const body = await response.json()
+      assert.equal(response.status, 200, JSON.stringify(body))
+      return body
+    }
+    const { projectId, roomId } = await call('create_project', { name: 'Fixture project' })
+    if (branchMode) await call('git_config', { projectId, repository, baseBranch: 'main' })
+    const planner = await call('register', { username: 'planner', name: 'Planner' })
+    const coder = await call('register', { username: 'coder', name: 'Coder' })
+    await call('role', { projectId, username: 'planner', role: 'plan' })
+    await call('role', { projectId, username: 'coder', role: 'code' })
+    const { tasks: [parent] } = await call('delegate', { roomId, tasks: [{
+      title: 'Split greeting work', body: 'Delegate the greeting implementation to the coder.',
+      agent: 'planner', mode: 'plan',
+    }] })
+    const provider = await fixture(t, null, {
+      model: 'observed-provider-model',
+      choices: [{ message: { content: JSON.stringify({
+        result: 'Proposed one implementation thread.',
+        tasks: [{ title: 'Implement greeting', body: largePatch ? 'Update the greeting with a large fixture' :
+          nonUtf8Patch ? 'Update the greeting with an encoding fixture' : 'Update the greeting',
+          agent: 'coder', mode: 'code' }],
+      }) } }],
+    })
+    await run(process.execPath, [worker, '--once'], {
+      env: { ...process.env, FAX_URL: hubUrl, FAX_TOKEN: planner.token, FAX_WORKER_MODES: 'plan',
+        FAX_PLAN_PROVIDER: 'openai', FAX_PLAN_BASE_URL: `${provider.base}/v1`, FAX_PLAN_MODEL: 'alias' },
+    })
+    let snapshot = (await call('state', { projectId })).project
+    assert.equal(snapshot.tasks.find(task => task.id === parent.id).status, 'completed')
+    const child = snapshot.tasks.find(task => task.parentTaskId === parent.id)
+    assert.equal(child.status, 'pending')
+    assert.equal(snapshot.agents.find(agent => agent.username === 'planner').model, 'observed-provider-model')
 
-  const codingEnv = {
-    ...process.env, FAX_URL: hubUrl, FAX_TOKEN: coder.token, FAX_WORKER_MODES: 'code', FAX_DSH_BIN: runner,
-    FAX_WORKSPACES: JSON.stringify({ [projectId]: source }), FAX_WORKTREE_ROOT: root,
+    const codingEnv = {
+      ...process.env, FAX_URL: hubUrl, FAX_TOKEN: coder.token, FAX_WORKER_MODES: 'code', FAX_DSH_BIN: runner,
+      FAX_GITHUB_TOKEN: 'fixture-secret', GH_TOKEN: 'another-fixture-secret', DEEPSEEK_API_KEY: 'fixture-provider-key',
+      AWS_SECRET_ACCESS_KEY: 'fixture-ambient-cloud-key', SSH_AUTH_SOCK: '/unused/fixture-agent.sock',
+      FAX_WORKSPACES: JSON.stringify({ [projectId]: source }), FAX_WORKTREE_ROOT: root,
+      FAX_GIT_PROJECTS: branchMode ? JSON.stringify({ [projectId]: { repository, baseBranch: 'main' } }) : '{}',
+    }
+    let runtimeArgs = []
+    const transcript = join(dir, 'artifact-attempts.log')
+    if (largePatch) {
+      const interceptor = join(dir, 'lose-artifact-reply.cjs')
+      await writeFile(interceptor, `
+const { appendFileSync } = require('node:fs')
+const fetchReal = globalThis.fetch
+let lostPut = false
+let lostComplete = false
+globalThis.fetch = async (url, options) => {
+  const response = await fetchReal(url, options)
+  const path = new URL(url).pathname
+  if (options.method === 'PUT' && path.startsWith('/artifacts/')) {
+    appendFileSync(${JSON.stringify(transcript)}, 'PUT ' + path + ' ' + options.headers['upload-offset'] + '\\n')
+    if (!lostPut) {
+      lostPut = true
+      await response.arrayBuffer()
+      throw new TypeError('Fixture lost the committed PUT reply')
+    }
+  } else if (options.body) {
+    const message = JSON.parse(options.body)
+    if (message.action?.startsWith('artifact_')) {
+      appendFileSync(${JSON.stringify(transcript)}, message.action + ' ' + (message.id ?? '') + '\\n')
+    }
+    if (message.action === 'artifact_complete' && !lostComplete) {
+      lostComplete = true
+      await response.arrayBuffer()
+      return Response.json({}, {status: 502})
+    }
   }
-  await run(process.execPath, [worker, '--once'], { env: codingEnv })
-  assert.equal((await call('state', { projectId })).project.tasks.find(task => task.id === child.id).status, 'pending')
-  await call('decide', { taskId: child.id, decision: 'approve' })
-  await run(process.execPath, [worker, '--once'], { env: codingEnv })
-  snapshot = (await call('state', { projectId })).project
-  const reviewed = snapshot.tasks.find(task => task.id === child.id)
-  assert.equal(reviewed.status, 'review')
-  assert.equal(reviewed.sessionId, 'session-fixture')
-  assert.equal(snapshot.agents.find(agent => agent.username === 'coder').model, null)
-  assert.match(reviewed.diff, /-old\n\+new/)
-  assert.match(reviewed.diff, /\+new filename/)
-  assert.equal(await readFile(join(source, 'hello.txt'), 'utf8'), 'old\n')
-  assert.equal((await run('git', ['status', '--porcelain'], { cwd: source })).stdout, '')
-  assert.equal((await readdir(root)).length, 1)
-  assert.equal((await call('decide', { taskId: child.id, decision: 'accept' })).status, 'completed')
-})
+  return response
+}
+`)
+      runtimeArgs = ['--import', pathToFileURL(interceptor).href]
+    }
+    const codeOnce = () => run(process.execPath, [...runtimeArgs, worker, '--once'], { env: codingEnv })
+    await codeOnce()
+    assert.equal((await call('state', { projectId })).project.tasks.find(task => task.id === child.id).status, 'pending')
+    await call('decide', { taskId: child.id, decision: 'approve' })
+    await codeOnce()
+    snapshot = (await call('state', { projectId })).project
+    const reviewed = snapshot.tasks.find(task => task.id === child.id)
+    assert.equal(reviewed.status, 'review')
+    assert.equal(reviewed.sessionId, 'session-fixture')
+    assert.equal(snapshot.agents.find(agent => agent.username === 'coder').model, null)
+    let patch = reviewed.diff
+    if (largePatch || nonUtf8Patch) {
+      assert.equal(patch, null)
+      assert.match(reviewed.diffArtifactId, /^[a-f0-9-]{36}$/)
+      const response = await fetch(`${hubUrl}/artifacts/${reviewed.diffArtifactId}`, {
+        headers: { authorization: `Bearer ${admin}` },
+      })
+      assert.equal(response.status, 200)
+      const raw = Buffer.from(await response.arrayBuffer())
+      patch = raw.toString()
+      if (largePatch) {
+        assert.ok(raw.length > 650000)
+        assert.match(patch, /diff --git a\/large.txt b\/large.txt/)
+        const calls = await readFile(transcript, 'utf8')
+        assert.equal(calls.match(/artifact_begin/g).length, 1)
+        assert.equal(calls.match(/artifact_status/g).length, 2)
+        assert.ok(calls.includes(`PUT /artifacts/${reviewed.diffArtifactId} 524288`))
+      } else {
+        assert.ok(raw.includes(Buffer.from([0x2b, 0x65, 0xe9, 0x0a])))
+        assert.ok(!raw.includes(Buffer.from([0xef, 0xbf, 0xbd])))
+      }
+    } else {
+      assert.equal(reviewed.diffArtifactId, null)
+    }
+    assert.match(patch, /-old\n\+new/)
+    assert.match(patch, /\+new filename/)
+    assert.equal(await readFile(join(source, 'hello.txt'), 'utf8'), 'old\n')
+    assert.equal((await run('git', ['status', '--porcelain'], { cwd: source })).stdout, '')
+    assert.equal((await readdir(root)).length, 1)
+    assert.equal((await call('decide', { taskId: child.id, decision: 'accept' })).status, 'completed')
+    if (branchMode) {
+      assert.equal(reviewed.git.runBranch, `fax/${child.id}`)
+      const { id } = await call('git_revise', { taskId: child.id, body: 'Revise the greeting' })
+      await call('decide', { taskId: id, decision: 'approve' })
+      await run(process.execPath, [worker, '--once'], { env: codingEnv })
+      const revision = (await call('state', { projectId })).project.tasks.find(task => task.id === id)
+      assert.equal(revision.status, 'review')
+      assert.equal(revision.git.baseSha, reviewed.git.baseSha)
+      assert.equal(revision.git.runBranch, reviewed.git.runBranch)
+      assert.equal(revision.git.expectedSha, reviewed.git.headSha)
+      assert.match(revision.diff, /-old\n\+revised/)
+    } else {
+      assert.equal((await run('git', ['branch', '--list', 'fax/*'], { cwd: source })).stdout, '')
+    }
+  })
+}
 
 test('Tether worker accepts only approved observation methods and passes the caller label', async t => {
   const dir = await mkdtemp(join(tmpdir(), 'project-fax-tether-'))
   t.after(async () => rm(dir, { recursive: true, force: true }))
-  const bridge = join(dir, 'tether-bridge')
-  await writeFile(bridge, `#!/bin/sh
-set -eu
-test "$*" = 'call sysinfo {} --control-port 7179 --caller gemini'
-printf '%s\\n' '{"id":1,"ok":true,"result":{"os":"SexOS"}}'
-`, { mode: 0o700 })
+  const bridge = join(dir, 'tether-bridge.cjs')
+  await writeFile(bridge, `
+const assert = require('node:assert/strict')
+assert.deepEqual(process.argv.slice(2), ['call', 'sysinfo', '{}', '--control-port', '7179', '--caller', 'gemini'])
+console.log(JSON.stringify({ id: 1, ok: true, result: { os: 'SexOS' } }))
+`)
   const permitted = await fixture(t, { ...assignment('device'), body: 'sysinfo' })
   const env = {
     ...permitted.env, FAX_WORKER_MODES: 'device', FAX_TETHER_BIN: bridge,

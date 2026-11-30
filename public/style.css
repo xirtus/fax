@@ -254,3 +254,30 @@ dialog::backdrop { background: #0b0813bc; backdrop-filter: blur(4px); }
 .label-title .icon-button { width: 26px; height: 26px; margin-right: -5px; }
 .label-title .icon-button svg { width: 14px; height: 14px; }
 .model-source { display: inline-block; color: var(--lavender-light); border: 1px solid #514061; border-radius: 4px; padding: 0 4px; margin-left: 5px; font-size: 9px; vertical-align: 1px; }
+.attachment { display: inline-flex; align-items: center; gap: 9px; max-width: 100%; padding: 7px 9px; margin-top: 5px; border: 1px solid #49365d; border-radius: 8px; background: #2b2239; color: var(--lavender-light); text-align: left; font-size: 12px; font-weight: 650; }
+.attachment:hover { border-color: #876aa2; background: #3a2b4a; }
+.attachment svg { flex: 0 0 auto; width: 15px; height: 15px; }
+.attachment > span { min-width: 0; overflow-wrap: anywhere; }
+.attachment small { display: block; margin-top: 1px; font-size: 10px; font-weight: 500; color: var(--muted); }
+.operation-section + .operation-section { margin-top: 12px; border-top: 1px solid var(--line); }
+.operation-actions { display: flex; flex-wrap: wrap; gap: 4px; margin: -4px 0 8px; }
+.operation-actions .quiet-button { min-height: 29px; padding: 4px 6px; }
+.operation-history { color: var(--muted); margin: 7px 0; font-size: 11px; }
+.operation-history summary { cursor: pointer; padding: 4px 3px; }
+.operation-history[open] summary { margin-bottom: 5px; }
+.operation-heads { margin: 0; padding-left: 17px; overflow-wrap: anywhere; }
+.operation-heads li + li { margin-top: 6px; }
+.image-option { display: flex; align-items: start; gap: 8px; }
+.image-option input { margin: 2px 0 0; accent-color: #b18be5; }
+.image-option small { display: block; margin-top: 3px; overflow-wrap: anywhere; }
+.image-source textarea { min-height: 45px; }
+.image-proof { margin-top: 12px; }
+.image-proof h3, .image-proof li { font-size: 11px; overflow-wrap: anywhere; }
+.image-proof ul { padding-left: 18px; color: var(--muted); }
+.branch-name { font-family: var(--mono); }
+.task-actions a { min-height: 27px; font-size: 11px; padding: 4px 6px; text-decoration: none; }
+.panel-controls { display: flex; justify-content: end; flex-wrap: wrap; align-items: center; gap: 2px; }
+.access-list { max-height: min(52vh, 440px); overflow: auto; overscroll-behavior: contain; }
+.batch-decision .field { font-weight: 680; }
+.batch-decision select { width: min(100%, 185px); }
+.batch-decision details p { margin-bottom: 4px; }

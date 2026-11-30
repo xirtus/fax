@@ -60,3 +60,29 @@ CREATE TABLE IF NOT EXISTS messages (
 );
 CREATE INDEX IF NOT EXISTS room_messages ON messages(room_id, created_at);
 INSERT OR IGNORE INTO agents(username, name) VALUES ('operator', 'You');
+CREATE TABLE IF NOT EXISTS message_artifacts (
+  message_id TEXT PRIMARY KEY REFERENCES messages(id),
+  artifact_id TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS access_grants (
+  id TEXT PRIMARY KEY,
+  token_hash TEXT UNIQUE NOT NULL,
+  project_id TEXT NOT NULL REFERENCES projects(id),
+  username TEXT NOT NULL REFERENCES agents(username),
+  role TEXT NOT NULL,
+  issued_at INTEGER NOT NULL,
+  expires_at INTEGER NOT NULL,
+  revoked_at INTEGER
+);
+CREATE TABLE IF NOT EXISTS access_audit (
+  id TEXT PRIMARY KEY,
+  actor TEXT NOT NULL REFERENCES agents(username),
+  action TEXT NOT NULL,
+  project_id TEXT REFERENCES projects(id),
+  target TEXT,
+  at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS task_patch_links (
+  task_id TEXT PRIMARY KEY REFERENCES tasks(id),
+  artifact_id TEXT NOT NULL
+);

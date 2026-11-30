@@ -1,0 +1,156 @@
+import assert from 'node:assert/strict'
+import { execFile } from 'node:child_process'
+import { once } from 'node:events'
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { test } from 'node:test'
+import { fileURLToPath, pathToFileURL } from 'node:url'
+import { promisify } from 'node:util'
+import { createFaxServer } from '../server.mjs'
+import { Store, token as makeToken } from '../store.mjs'
+
+const exec = promisify(execFile)
+const worker = fileURLToPath(new URL('../scripts/image-worker.mjs', import.meta.url))
+
+test('image worker checks out exact heads and refuses stale proof or a ref moved outside the hub', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'fax-image-test-'))
+  t.after(() => rm(root, { recursive: true, force: true, maxRetries: 3 }))
+  const checkout = join(root, 'checkout')
+  const mirror = join(root, 'mirror.git')
+  await mkdir(checkout)
+  const git = (args, cwd = checkout) => exec('git', args, { cwd }).then(({ stdout }) => stdout.trim())
+  const commit = async title => {
+    await git(['add', '.'])
+    await git(['-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '-qm', title])
+    return git(['rev-parse', 'HEAD'])
+  }
+  await git(['init', '-qb', 'main'])
+  await writeFile(join(checkout, 'fixture.txt'), 'base')
+  const baseHead = await commit('base')
+  await git(['switch', '-qc', 'candidate'])
+  await writeFile(join(checkout, 'fixture.txt'), 'candidate')
+  const head = await commit('candidate')
+  await git(['clone', '-q', '--bare', checkout, mirror], root)
+
+  const admin = makeToken()
+  const store = new Store(':memory:', admin)
+  const server = createFaxServer(store)
+  server.listen(0, '127.0.0.1')
+  await once(server, 'listening')
+  t.after(async () => {
+    await new Promise(resolve => {
+      server.close(resolve)
+      server.closeAllConnections()
+    })
+    store.db.close()
+  })
+  const base = `http://127.0.0.1:${server.address().port}`
+  async function call(action, fields) {
+    const response = await fetch(`${base}/api`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: `Bearer ${admin}` },
+      body: JSON.stringify({ action, ...fields }),
+    })
+    const body = await response.json()
+    assert.equal(response.status, 200, JSON.stringify(body))
+    return body
+  }
+  const { projectId } = await call('create_project', { name: 'Image fixture' })
+  const agent = await call('register', { username: 'image-worker', name: 'Image worker' })
+  await call('role', { projectId, username: 'image-worker', role: 'code' })
+  const repo = 'fixture/source'
+  const ref = 'refs/heads/candidate'
+  const operations = (op, fields) => call('operations', { op, projectId, ...fields })
+  await operations('image_head', { repo, ref, head })
+  const enqueue = () => operations('image_enqueue', {
+    title: 'Exact-head fixture', baseHead, entries: [{ repo, ref, head, checks: ['Boot', 'Verify'] }],
+  })
+
+  const driver = join(root, 'driver.cjs')
+  await writeFile(driver, `
+const assert = require('node:assert/strict')
+const { execFileSync } = require('node:child_process')
+const { readFileSync, writeFileSync, realpathSync } = require('node:fs')
+assert.equal(process.env.FAX_TOKEN, undefined)
+assert.equal(process.env.FAX_GITHUB_TOKEN, undefined)
+assert.equal(process.env.FAX_GITHUB_CHECKS_TOKEN, undefined)
+assert.equal(process.env.AWS_SECRET_ACCESS_KEY, undefined)
+assert.equal(process.env.SSH_AUTH_SOCK, undefined)
+assert.equal(process.env.IMAGE_FIXTURE_SIGNING_MODE, 'test-only-signed-driver')
+const input = JSON.parse(readFileSync(process.env.FAX_IMAGE_INPUT, 'utf8'))
+const at = cwd => execFileSync('git', ['rev-parse', 'HEAD'], { cwd, encoding: 'utf8' }).trim()
+assert.equal(realpathSync(process.cwd()), realpathSync(input.baseWorktree))
+assert.equal(input.baseHead, at(input.baseWorktree))
+for (const entry of input.entries) assert.equal(entry.head, at(entry.worktree))
+const stale = process.argv[2] === 'stale'
+writeFileSync(process.env.FAX_IMAGE_PROOF, JSON.stringify({
+  digest: input.digest, baseHead: input.baseHead, results: input.entries.map(entry => ({
+    repo: entry.repo, ref: entry.ref, head: stale ? input.baseHead : entry.head,
+    checks: entry.checks.map(name => ({ name, passed: true })), log: 'fixture-checks',
+  })),
+}))
+`)
+  const config = join(root, 'worker.json')
+  const run = async (mode, reporting = {}) => {
+    await writeFile(config, JSON.stringify({ projectId, baseRepository: repo,
+      repositories: { [repo]: { remote: mirror, refs: ['refs/heads/main', ref] } },
+      build: [driver, mode], timeoutMs: 5000, inheritEnv: ['IMAGE_FIXTURE_SIGNING_MODE'], ...reporting.config,
+    }))
+    return exec(process.execPath, [...(reporting.runtimeArgs ?? []), worker, '--config', config, '--once'], {
+      env: { ...process.env, FAX_URL: base, FAX_TOKEN: agent.token, FAX_GITHUB_TOKEN: 'not-for-builder',
+        FAX_GITHUB_CHECKS_TOKEN: 'not-for-builder-checks', AWS_SECRET_ACCESS_KEY: 'fixture-ambient-cloud-key',
+        SSH_AUTH_SOCK: '/unused/fixture-agent.sock', IMAGE_FIXTURE_SIGNING_MODE: 'test-only-signed-driver' },
+      timeout: 15_000,
+    })
+  }
+  const view = async id => (await operations('state')).images.runs.find(run => run.id === id)
+  const correct = await enqueue()
+  await run('good')
+  assert.equal((await view(correct.id)).status, 'passed')
+  assert.equal((await view(correct.id)).results[0].head, head)
+
+  const checksConfig = join(root, 'checks.json')
+  const transcript = join(root, 'github-calls.log')
+  const interceptor = join(root, 'fake-github.cjs')
+  await writeFile(checksConfig, JSON.stringify({ projectId, repositories: [repo] }))
+  await writeFile(interceptor, `
+const { appendFileSync } = require('node:fs')
+const assert = require('node:assert/strict')
+const originalFetch = globalThis.fetch
+globalThis.fetch = async (input, options) => {
+  const url = new URL(input)
+  if (url.origin === ${JSON.stringify(base)}) return originalFetch(input, options)
+  assert.equal(url.origin, 'https://api.github.com')
+  assert.equal(options.headers.Authorization, 'Bearer not-for-builder-checks')
+  appendFileSync(${JSON.stringify(transcript)}, JSON.stringify([url.pathname, options.method]) + '\\n')
+  if (options.method === 'GET') return Response.json({ total_count: 0, check_runs: [] })
+  assert.equal(JSON.parse(options.body).head_sha, ${JSON.stringify(head)})
+  return Response.json({}, { status: 502 })
+}
+`)
+  const optedIn = await enqueue()
+  await assert.rejects(run('good', { config: { checksConfig }, runtimeArgs: ['--import', pathToFileURL(interceptor).href] }),
+    error => error.code === 1 && /proof is saved/.test(error.stderr))
+  assert.equal((await view(optedIn.id)).status, 'passed')
+  const requests = (await readFile(transcript, 'utf8')).trim().split('\n').map(line => JSON.parse(line))
+  assert.deepEqual(requests, [
+    [`/repos/${repo}/commits/${head}/check-runs`, 'GET'],
+    [`/repos/${repo}/check-runs`, 'POST'],
+  ])
+
+  const bogus = await enqueue()
+  await assert.rejects(run('stale'), { code: 1 })
+  const stale = await view(bogus.id)
+  assert.equal(stale.status, 'interrupted')
+  assert.equal(stale.results, null)
+  assert.match(stale.note, /exact heads/)
+
+  const moved = await enqueue()
+  await git(['update-ref', ref, baseHead], mirror)
+  await assert.rejects(run('unexpected'), { code: 1 })
+  const invalidated = await view(moved.id)
+  assert.equal(invalidated.status, 'interrupted')
+  assert.equal(invalidated.results, null)
+  assert.match(invalidated.note, /fetched ref moved/)
+})

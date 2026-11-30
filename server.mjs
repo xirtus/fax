@@ -1,10 +1,13 @@
 import { createServer } from 'node:http';
 import { readFile, mkdir } from 'node:fs/promises';
-import { existsSync, readFileSync, writeFileSync } from 'node:fs';
-import { resolve } from 'node:path';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { join, resolve } from 'node:path';
+import { tmpdir } from 'node:os';
+import { pipeline } from 'node:stream/promises';
 import { pathToFileURL } from 'node:url';
 import { Store, RequestError, token } from './store.mjs';
 import { seedDemo } from './demo.mjs';
+import { ArtifactError } from './artifacts.mjs';
 
 const MAX_BODY = 768 * 1024;
 const TYPES = {
@@ -19,8 +22,8 @@ const SECURITY_HEADERS = {
   'X-Frame-Options': 'DENY',
   'Content-Security-Policy': "default-src 'self'; img-src 'self' data:; style-src 'self'; connect-src 'self'; script-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'",
 };
-const json = (res, status, body) => {
-  res.writeHead(status, { ...SECURITY_HEADERS, 'Content-Type': 'application/json; charset=utf-8' });
+const json = (res, status, body, headers = {}) => {
+  res.writeHead(status, { ...SECURITY_HEADERS, ...headers, 'Content-Type': 'application/json; charset=utf-8' });
   res.end(JSON.stringify(body));
 };
 
@@ -46,16 +49,65 @@ async function readRequest(req) {
   }
 }
 
+function authenticate(store, req) {
+  const match = /^Bearer ([A-Za-z0-9_-]+)$/.exec(req.headers.authorization ?? '');
+  return store.authenticate(match?.[1]);
+}
+
+function requireArtifacts(store) {
+  if (!store.artifacts) throw new RequestError(404, 'Artifact storage is unavailable.');
+  return store.artifacts;
+}
+
+async function apiAction(store, me, body) {
+  switch (body?.action) {
+    case 'artifact_begin': return requireArtifacts(store).begin(me, body);
+    case 'artifact_status': return requireArtifacts(store).status(me, body.id);
+    case 'artifact_list': return { artifacts: requireArtifacts(store).list(me, body.projectId) };
+    case 'artifact_complete': return await requireArtifacts(store).complete(me, body.id);
+    default: return store.execute(me, body);
+  }
+}
+
+async function artifactResponse(store, req, res, id) {
+  const me = authenticate(store, req);
+  const artifacts = requireArtifacts(store);
+  if (req.method === 'PUT') {
+    if (req.headers['content-type'] !== 'application/octet-stream') {
+      throw new RequestError(415, 'Send application/octet-stream.');
+    }
+    const value = req.headers['upload-offset'];
+    if (typeof value !== 'string' || !/^\d+$/.test(value)) throw new RequestError(400, 'Supply Upload-Offset.');
+    const length = req.headers['content-length'];
+    const artifact = await artifacts.append(me, id, Number(value), req, length == null ? null : Number(length));
+    json(res, 200, artifact, { 'Upload-Offset': String(artifact.offset) });
+    return;
+  }
+  if (!['GET', 'HEAD'].includes(req.method)) throw new RequestError(405, 'Use GET, HEAD or PUT.');
+  const opened = artifacts.open(me, id, req.headers.range);
+  res.writeHead(opened.status, { ...SECURITY_HEADERS, ...opened.headers });
+  if (req.method === 'HEAD') {
+    opened.stream.destroy();
+    res.end();
+    return;
+  }
+  await pipeline(opened.stream, res);
+}
+
 export function createFaxServer(store) {
   return createServer({ requestTimeout: 20_000, headersTimeout: 10_000 }, async (req, res) => {
     try {
       const path = new URL(req.url ?? '/', 'http://localhost').pathname;
+      const artifact = /^\/artifacts\/([0-9a-f-]{36})$/.exec(path);
+      if (artifact) {
+        await artifactResponse(store, req, res, artifact[1]);
+        return;
+      }
       if (path === '/api') {
         if (req.method !== 'POST') throw new RequestError(405, 'Use POST for API actions.');
-        const match = /^Bearer ([A-Za-z0-9_-]+)$/.exec(req.headers.authorization ?? '');
-        const me = store.authenticate(match?.[1]);
+        const me = authenticate(store, req);
         const body = await readRequest(req);
-        json(res, 200, store.execute(me, body));
+        json(res, 200, await apiAction(store, me, body));
         return;
       }
       if (!['GET', 'HEAD'].includes(req.method)) throw new RequestError(405, 'Use GET or HEAD.');
@@ -74,7 +126,10 @@ export function createFaxServer(store) {
       res.end(req.method === 'HEAD' ? undefined : data);
     } catch (error) {
       if (!res.headersSent) {
-        if (error instanceof RequestError) json(res, error.status, { error: error.message });
+        req.resume();
+        if (error instanceof RequestError || error instanceof ArtifactError) {
+          json(res, error.status, { error: error.message }, error.headers);
+        }
         else {
           console.error(error);
           json(res, 500, { error: 'Project Fax could not complete the request.' });
@@ -111,7 +166,14 @@ async function main() {
       throw new Error('FAX_ADMIN_TOKEN must contain 32–256 letters, numbers, hyphens or underscores.');
     }
   }
-  const store = new Store(demo ? ':memory:' : resolve(data, 'fax.sqlite'), secret);
+  const statePath = demo ? mkdtempSync(join(tmpdir(), 'fax-demo-')) : data;
+  const store = new Store(demo ? ':memory:' : resolve(statePath, 'fax.sqlite'), secret, {
+    artifactPath: resolve(statePath, 'artifacts'),
+  });
+  if (demo) process.on('exit', () => {
+    store.artifacts.close();
+    rmSync(statePath, { recursive: true, force: true });
+  });
   if (demo) seedDemo(store, secret);
   const server = createFaxServer(store);
   server.listen(port, host, () => {

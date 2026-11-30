@@ -1,3 +1,6 @@
+import { fileSize, saveAttachment, sendAttachment } from "./attachments.js";
+import { createOperationsUI } from "./operations.js";
+
 const icons = {
   add: '<path d="M12 5v14M5 12h14"/>',
   arrow: '<path d="M5 12h14m-6-6 6 6-6 6"/>',
@@ -11,10 +14,13 @@ const icons = {
   search: '<circle cx="10.5" cy="10.5" r="5.5"/><path d="m15 15 4.5 4.5"/>',
   team: '<path d="M15 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2m20 0v-2a4 4 0 0 0-3-3.9M16 3.2a4 4 0 0 1 0 7.7"/><circle cx="8.5" cy="7" r="4"/>',
   tasks: '<rect x="5" y="3" width="14" height="18" rx="2"/><path d="m8.5 12 2.5 2.5 4.5-5"/>',
+  operations: '<path d="M4 7h16M4 12h16M4 17h16"/><circle cx="9" cy="7" r="2" fill="#1b1826"/><circle cx="15" cy="12" r="2" fill="#1b1826"/><circle cx="9" cy="17" r="2" fill="#1b1826"/>',
   logout: '<path d="M10 4H5v16h5m5-13 5 5-5 5m-6-5h11"/>',
   menu: '<path d="M4 6h16M4 12h16M4 18h16"/>',
   lock: '<rect x="5" y="10" width="14" height="11" rx="2"/><path d="M8 10V7a4 4 0 0 1 8 0v3"/>',
   copy: '<rect x="8" y="8" width="12" height="12" rx="2"/><path d="M16 8V6a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h2"/>',
+  clip: '<path d="m8 13 6.6-6.6a2.5 2.5 0 0 1 3.5 3.5l-8.7 8.7a4 4 0 0 1-5.7-5.7l8.4-8.4"/>',
+  download: '<path d="M12 3v12m-5-5 5 5 5-5M5 16v4h14v-4"/>',
   folder: '<path d="M3 7a2 2 0 0 1 2-2h5l2 2h7a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/>',
 };
 const icon = name => `<svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linejoin="round" stroke-linecap="round">${icons[name] || ""}</svg>`;
@@ -25,8 +31,9 @@ const BRAND = '<span class="brand-mark" aria-hidden="true"><i></i><i></i><i></i>
 const avatarVariants = 6;
 const roleLabels = {chat:"Chat", plan:"Planning", code:"Coding", device:"Device access"};
 const statusLabels = {pending:"Needs approval", queued:"Queued", running:"Running", review:"In review", completed:"Complete", failed:"Failed", rejected:"Rejected", interrupted:"Interrupted"};
-const modeLabels = {plan:"Plan", code:"Code", device:"Tether"};
+const modeLabels = {plan:"Plan", code:"Code", device:"Tether", publish:"Publish"};
 const drafts = new Map();
+const knownArtifacts = new Map();
 const initial = new URL(location.href);
 const fragment = new URLSearchParams(initial.hash.slice(1));
 let token = fragment.get("token") || sessionStorage.getItem("fax-token") || "";
@@ -51,11 +58,12 @@ $("mobile-nav").innerHTML = icon("menu");
 $("findbar").querySelector("button").innerHTML = icon("close");
 $("search-button").setAttribute("aria-label", "Find in room");
 
-async function api(action, fields = {}) {
+async function api(action, fields = {}, signal) {
   const response = await fetch("/api", {
     method: "POST",
     headers: { Authorization: "Bearer " + token, "Content-Type": "application/json" },
     body: JSON.stringify({action, ...fields}),
+    signal,
     cache: "no-store"
   });
   const data = await response.json().catch(() => ({}));
@@ -89,6 +97,9 @@ function showGate(clear = false) {
     sessionStorage.removeItem("fax-token");
     snapshot = undefined;
     drafts.clear();
+    knownArtifacts.clear();
+    operationsUi.reset();
+    if ($("dialog").open) $("dialog").close();
     $("compose-input").value = "";
     rendered.clear();
     requestId++;
@@ -122,6 +133,10 @@ async function refresh({force = false, polling = false} = {}) {
     $("workspace").hidden = false;
     setConnection(true);
     render(moved);
+    if (activeTab === "operations") operationsUi.refresh(currentProject);
+    if (snapshot.messages?.some(message => message.artifactId && !knownArtifacts.has(message.artifactId))) {
+      loadArtifacts(currentProject);
+    }
   } catch (error) {
     if (id !== requestId) return;
     if (error.status === 404 && (currentProject || currentRoom)) {
@@ -142,6 +157,17 @@ async function refresh({force = false, polling = false} = {}) {
     setConnection(false);
   } finally {
     if (id === requestId || !token) requestPending = false;
+  }
+}
+
+async function loadArtifacts(projectId) {
+  try {
+    const {artifacts} = await api("artifact_list", {projectId});
+    if (currentProject !== projectId || !snapshot) return;
+    for (const artifact of artifacts) knownArtifacts.set(artifact.id, artifact);
+    render();
+  } catch {
+    // The file button can still look up an artifact when its download is requested.
   }
 }
 
@@ -240,7 +266,9 @@ function roomMarkup(room, rooms, messages, me) {
     const inline = links.length ? `<div class="inline-threads">${links.join("")}</div>` : "";
     const author = canMessage ? button("dm", name, "", {username:message.author}) : `<strong>${esc(name)}</strong>`;
     const timestamp = date ? `<time datetime="${date.toISOString()}" title="${esc(date.toLocaleString())}">${esc(date.toLocaleTimeString([], {hour:"numeric", minute:"2-digit"}))}</time>` : "";
-    return `${divider}<article class="message" data-message="${esc(message.id)}">${avatar(name, message.author)}<div><div class="message-meta">${author}${timestamp}</div><p class="message-body">${esc(message.body)}</p></div>${kind !== "dm" ? button("new-thread", "Start a thread on this message", "thread", {id:message.id}, "icon-button reply-button", true) : ""}${inline}</article>`;
+    const artifact = knownArtifacts.get(message.artifactId);
+    const attachment = message.artifactId ? `<button type="button" class="attachment" data-action="download" data-id="${esc(message.artifactId)}">${icon("download")}<span>${esc(artifact?.name || "Download file")}${artifact ? `<small>${fileSize(artifact.size)}</small>` : ""}</span></button>` : "";
+    return `${divider}<article class="message" data-message="${esc(message.id)}">${avatar(name, message.author)}<div><div class="message-meta">${author}${timestamp}</div>${message.body ? `<p class="message-body">${esc(message.body)}</p>` : ""}${attachment}</div>${kind !== "dm" ? button("new-thread", "Start a thread on this message", "thread", {id:message.id}, "icon-button reply-button", true) : ""}${inline}</article>`;
   }).join("");
   return `<section class="room-intro"><span class="room-symbol">${icon(kind)}</span><h2>${esc(heading)}</h2><p>${intro}</p></section>${rows}`;
 }
@@ -255,10 +283,20 @@ function inspectorMarkup(project, me, room) {
   const agents = project?.agents || [];
   const tasks = project?.tasks || [];
   const active = agents.filter(a => a.online).length;
+  const tabs = {team:"Team", tasks:"Tasks", operations:"Ops"};
+  const navigation = `<nav class="inspector-tabs" aria-label="Inspector">${Object.entries(tabs).map(([tab,label]) => `<button type="button" class="quiet-button" data-action="panel-tab" data-id="${tab}" aria-pressed="${tab === activeTab}">${icon(tab)}${label}</button>`).join("")}</nav>`;
+  if (activeTab === "operations") return navigation + operationsUi.markup(project, me);
+  const teamControls = me.admin && project
+    ? `<div class="panel-controls">${button("project-access", "Access", "lock")}${button("invite", "Invite", "add")}</div>` : "";
+  const pendingCount = tasks.filter(task => task.status === "pending").length;
+  const taskControls = me.admin && project ? `<div class="panel-controls">
+    ${pendingCount ? button("batch-decide", "Decide", "tasks") : ""}
+    ${room && room.kind !== "dm" && assignable().length ? button("delegate", "Assign", "add") : ""}
+  </div>` : "";
   const heading = activeTab === "team"
-    ? `<div class="panel-heading"><div><h2>Project team</h2><p>${active} online · ${agents.length} ${agents.length === 1 ? "agent" : "agents"}</p></div>${me.admin && project ? button("invite", "Invite", "add") : ""}</div>`
-    : `<div class="panel-heading"><div><h2>Project tasks</h2><p>${tasks.filter(task => ["pending", "queued", "running", "review"].includes(task.status)).length} active · ${tasks.length} total</p></div>${me.admin && room && room.kind !== "dm" && assignable().length ? button("delegate", "Assign", "add") : ""}</div>`;
-  return `<nav class="inspector-tabs" aria-label="Inspector">${["team", "tasks"].map(tab => `<button type="button" class="quiet-button" data-action="panel-tab" data-id="${tab}" aria-pressed="${tab === activeTab}">${icon(tab)}${tab === "team" ? "Team" : "Tasks"}</button>`).join("")}</nav>${heading}${activeTab === "team" ? agents.map(agent => {
+    ? `<div class="panel-heading"><div><h2>Project team</h2><p>${active} online · ${agents.length} ${agents.length === 1 ? "agent" : "agents"}</p></div>${teamControls}</div>`
+    : `<div class="panel-heading"><div><h2>Project tasks</h2><p>${pendingCount} awaiting approval · ${tasks.length} total</p></div>${taskControls}</div>`;
+  return `${navigation}${heading}${activeTab === "team" ? agents.map(agent => {
     const presence = agentPresence(agent);
     const timestamp = agent.online ? (agent.model || "Model unknown") : "Offline";
     const details = [timestamp, presence.state === "busy" ? "Working" : "", agent.online ? agent.device : ""].filter(Boolean).join(" · ");
@@ -270,16 +308,20 @@ function inspectorMarkup(project, me, room) {
     const state = text(task.status).toLowerCase();
     const style = ["failed","interrupted","rejected"].includes(state) ? "failed" : state === "completed" ? "done" : "";
     const actions = [button("room", "Thread", "thread", {id:task.roomId})];
-    if (task.result || task.diff || task.sessionId || state === "review") actions.push(button("review", task.diff ? "Review diff" : "View result", "tasks", {id:task.id}));
+    if (task.result || task.diff || task.diffArtifactId || task.sessionId || state === "review") actions.push(button("review", task.diff || task.diffArtifactId ? "Review diff" : "View result", "tasks", {id:task.id}));
     if (me.admin && state === "pending") {
       actions.push(button("decide", "Approve", "", {id:task.id, decision:"approve"}, "primary-button"));
       actions.push(button("decide", "Reject", "", {id:task.id, decision:"reject"}));
     }
     if (me.admin && state === "review") {
-      if (typeof task.diff === "string") actions.push(button("decide", "Accept", "", {id:task.id, decision:"accept"}, "primary-button"));
+      if (typeof task.diff === "string" || task.diffArtifactId) actions.push(button("decide", "Accept", "", {id:task.id, decision:"accept"}, "primary-button"));
       actions.push(button("decide", "Reject", "", {id:task.id, decision:"reject"}));
     }
-    return `<article class="task-card"><div class="task-title"><h3>${esc(task.title)}</h3><span class="task-status ${style}">${esc(statusLabels[state] || state)}</span></div><p>${esc(modeLabels[task.mode] || task.mode)} · @${esc(task.agent)}</p><div class="task-actions">${actions.join("")}</div></article>`;
+    if (me.admin && handoffCandidates(task).length) actions.push(button("handoff", "Hand off", "split", {id:task.id}));
+    const branch = task.git?.runBranch;
+    const title = `<div class="task-title"><h3>${esc(task.title)}</h3><span class="task-status ${style}">${esc(statusLabels[state] || state)}</span></div>`;
+    const metadata = `<p>${esc(modeLabels[task.mode] || task.mode)} · @${esc(task.agent)}</p>${branch ? `<p class="branch-name"><code>${esc(branch)}</code></p>` : ""}`;
+    return `<article class="task-card">${title}${metadata}<div class="task-actions">${actions.join("")}${gitActions(task).join("")}</div></article>`;
   }).join("") || '<p class="panel-empty">Assigned work and approvals will appear here.</p>'}`;
 }
 
@@ -296,6 +338,7 @@ function render(moved = false) {
   $("room-header").hidden = !room;
   $("search-button").hidden = !room;
   $("compose").hidden = !room;
+  $("compose").querySelector('[data-action="attach"]').hidden = !room || room.kind === "dm";
   $("compose").querySelector('[data-action="delegate"]').hidden = !room || room.kind === "dm" || !me.admin || !assignable().length;
   $("compose-input").placeholder = room ? `Write to ${roomKind(room) === "hash" ? "#" : roomKind(room) === "dm" ? "@" : ""}${roomLabel(room)}…` : "Write a message…";
   patch("room-header", room ? `<span class="room-symbol">${icon(roomKind(room))}</span><div><h1>${esc(roomLabel(room))}</h1><p>${({dm:"Direct message",thread:"Project thread",hash:"Project room"})[roomKind(room)]}</p></div>${room.parentId ? button("room", "Parent room", "arrow", {id:room.parentId}) : room.kind !== "dm" ? button("new-thread", "New thread", "thread") : ""}` : "");
@@ -360,7 +403,7 @@ function modal(title, description, fields, submitText, submit) {
       const keepOpen = await submit(data, form);
       if (!keepOpen && dialog.contains(form)) dialog.close();
     } catch (error) {
-      dialogError(error.message);
+      if (error.name !== "AbortError") dialogError(error.message);
     } finally {
       button.disabled = false;
     }
@@ -369,8 +412,36 @@ function modal(title, description, fields, submitText, submit) {
 function field(label, name, props = "", type = "input") {
   return `<label class="field"><span>${label}</span>${type === "textarea" ? `<textarea name="${name}" ${props}></textarea>` : `<input name="${name}" ${props}>`}</label>`;
 }
-function select(label, name, options) {
-  return `<label class="field"><span>${label}</span><select name="${name}" required>${options.map(([key,label,selected]) => `<option value="${esc(key)}"${selected ? " selected" : ""}>${esc(label)}</option>`).join("")}</select></label>`;
+
+function attachToRoom() {
+  const {room, project, me} = snapshot;
+  if (!room || room.kind === "dm") return;
+  const fields = field("File", "file", 'type="file" required')
+    + field("Caption (optional)", "caption", 'maxlength="20000"', "textarea")
+    + field("SHA-256 (required above 64 MiB)", "digest", 'maxlength="64" spellcheck="false"')
+    + '<p class="dialog-note" id="upload-progress" role="status" aria-live="polite">Choose the same file again to resume an interrupted upload.</p>';
+  modal("Attach file", "Members of this project can download it.", fields, "Upload and send", async (data, form) => {
+    const controller = new AbortController();
+    const dialog = $("dialog");
+    const cancel = () => controller.abort();
+    dialog.addEventListener("close", cancel, {once:true});
+    const progress = message => { form.querySelector("#upload-progress").textContent = message; };
+    try {
+      const artifact = await sendAttachment({
+        file:data.get("file"), digest:value(data,"digest"), caption:value(data,"caption"),
+        auth:token, projectId:project.id, roomId:room.id, username:me.username,
+        api, signal:controller.signal, progress,
+      });
+      knownArtifacts.set(artifact.id, artifact);
+      await refresh({force:true, polling:true});
+      feedback("File sent.");
+    } finally {
+      dialog.removeEventListener("close", cancel);
+    }
+  });
+}
+function select(label, name, options, required = true) {
+  return `<label class="field"><span>${esc(label)}</span><select name="${esc(name)}"${required ? " required" : ""}>${options.map(([key,label,selected]) => `<option value="${esc(key)}"${selected ? " selected" : ""}>${esc(label)}</option>`).join("")}</select></label>`;
 }
 async function pick(projectId, roomId) {
   currentProject = projectId;
@@ -401,17 +472,187 @@ function invite() {
       feedback("Agent invited.");
     } : null);
 }
+
+const roles = Object.keys(roleLabels);
+const roleIndex = role => roles.indexOf(role);
+const dateLabel = time => dateOf(time)?.toLocaleString() || "Unknown time";
+
+async function projectAccess() {
+  if (!snapshot?.me.admin || !snapshot.project) return;
+  const {id:projectId, agents} = snapshot.project;
+  const {grants} = await api("grant_list", {projectId});
+  if (snapshot?.project?.id !== projectId || !snapshot.me.admin) return;
+  const now = Date.now();
+  const members = new Map(agents.map(agent => [agent.username, agent]));
+  const entries = grants.map(grant => {
+    const member = members.get(grant.username);
+    const active = grant.revokedAt == null && grant.expiresAt > now;
+    const status = grant.revokedAt != null ? "Revoked"
+      : grant.expiresAt <= now ? "Expired" : !member ? "Membership removed" : "Active";
+    const limited = active && member && roleIndex(member.role) < roleIndex(grant.role)
+      ? ` · Limited to ${roleLabels[member.role]}` : "";
+    return `<article class="task-card"><div class="task-title"><h3>@${esc(grant.username)}</h3>
+      <span class="task-status ${status === "Active" ? "done" : ""}">${status}</span></div>
+      <p>${esc(roleLabels[grant.role] || grant.role)}${esc(limited)} · Expires ${esc(dateLabel(grant.expiresAt))}</p>
+      ${active ? `<div class="task-actions">${button("revoke-grant", "Revoke", "", {id:grant.id, username:grant.username})}</div>` : ""}</article>`;
+  }).join("");
+  modal("Project access", "Temporary tokens are restricted to this project and the agent’s assigned role.",
+    `<div class="access-list">${entries || '<p class="panel-empty">No temporary grants yet.</p>'}</div>
+    <div class="dialog-footer">${button("project-audit", "Audit history", "tasks")}${agents.length ? button("issue-grant", "Issue token", "add", {}, "primary-button") : ""}</div>`);
+}
+
+function issueGrant() {
+  if (!snapshot?.me.admin || !snapshot.project) return;
+  const {id:projectId, agents} = snapshot.project;
+  if (!agents.length) return;
+  modal("Issue a temporary token", "Choose the maximum access and an expiration time.",
+    select("Agent", "username", agents.map(agent => [agent.username, `${agent.name || agent.username} · @${agent.username}`]))
+    + select("Maximum role", "role", Object.entries(roleLabels))
+    + field("Expires in minutes", "minutes", 'type="number" required min="1" max="1440" value="60"'),
+    "Issue token", async (data, form) => {
+      const operatorToken = token;
+      const {token:grantToken, expiresAt} = await api("grant_issue", {
+        projectId, username:value(data,"username"), role:value(data,"role"), ttlSeconds:Number(value(data,"minutes")) * 60,
+      });
+      if (token !== operatorToken || snapshot?.project?.id !== projectId || !snapshot.me.admin || !$("dialog").contains(form)) return;
+      modal("Temporary access token", `Expires ${dateLabel(expiresAt)}. Copy it into the agent’s private configuration.`,
+        '<label class="field"><span>Token shown once</span><input id="worker-token" type="password" autocomplete="off" readonly></label>'
+        + `<div class="dialog-footer">${button("show-grant", "Show token", "")}${button("copy-token", "Copy token", "copy", {}, "primary-button")}${button("project-access", "Back to access", "")}</div>`);
+      $("worker-token").value = grantToken;
+      return true;
+    });
+  const form = $("dialog").querySelector("form");
+  const member = form.elements.username;
+  const role = form.elements.role;
+  const selectRoles = () => {
+    const maximum = roleIndex(agents.find(agent => agent.username === member.value)?.role);
+    for (const option of role.options) option.disabled = roleIndex(option.value) > maximum;
+    if (role.selectedOptions[0]?.disabled) role.value = "chat";
+  };
+  member.addEventListener("change", selectRoles);
+  selectRoles();
+}
+
+const auditLabels = {
+  grant_issue:"Issued temporary token", grant_revoke:"Revoked temporary token", handoff:"Handed off work",
+  task_approve:"Approved task", task_accept:"Accepted result", task_reject:"Rejected task",
+  git_config:"Updated Git settings", git_revise:"Requested revision", git_publish:"Requested publication",
+};
+
+async function projectAudit() {
+  if (!snapshot?.me.admin || !snapshot.project) return;
+  const projectId = snapshot.project.id;
+  const {events} = await api("audit_list", {projectId});
+  if (snapshot?.project?.id !== projectId || !snapshot.me.admin) return;
+  const entries = events.map(event => {
+    const label = auditLabels[event.action] || text(event.action).replaceAll("_", " ");
+    const target = typeof event.target === "string" && (
+      /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(event.target)
+      || (event.action === "git_config" && /^[a-z\d-]+\/[a-z\d._-]+$/i.test(event.target))
+    ) ? event.target : "";
+    return `<article class="task-card"><div class="task-title"><h3>${esc(label)}</h3></div>
+      <p>@${esc(event.actor)} · ${esc(dateLabel(event.at))}</p>
+      ${target ? `<p><code>${esc(target)}</code></p>` : ""}</article>`;
+  }).join("");
+  modal("Project audit history", "", `<div class="access-list">${entries || '<p class="panel-empty">No operator activity recorded.</p>'}</div>
+    <div class="dialog-footer">${button("project-access", "Back to access", "")}</div>`);
+}
+
+function batchDecide() {
+  if (!snapshot?.me.admin) return;
+  const pending = (snapshot.project?.tasks || []).filter(task => task.status === "pending");
+  if (!pending.length) return;
+  const fields = pending.map(task => `<div class="task-card batch-decision">
+    ${select(task.title, task.id, [["","Leave pending"],["approve","Approve"],["reject","Reject"]], false)}
+    <p>${esc(modeLabels[task.mode] || task.mode)} · @${esc(task.agent)}</p>
+    ${task.body ? `<details class="operation-history"><summary>Read brief</summary><p class="message-body">${esc(task.body)}</p></details>` : ""}</div>`).join("");
+  modal("Decide pending tasks", "Choose a decision for each task you want to change. Fax applies one batch of up to 20 together.",
+    `<div class="access-list">${fields}</div><p class="dialog-note" id="decision-count" role="status">0 selected</p>`, "Apply decisions", async data => {
+      const decisions = pending.map(task => ({taskId:task.id, decision:value(data,task.id)})).filter(item => item.decision);
+      if (!decisions.length || decisions.length > 20) throw new Error("Choose between one and 20 decisions.");
+      const {results} = await api("decide_batch", {decisions});
+      await refresh({force:true});
+      feedback(results.length === 1 ? "Decision applied." : `${results.length} decisions applied.`);
+    });
+  const form = $("dialog").querySelector("form");
+  const apply = form.querySelector("[type=submit]");
+  const countDecisions = () => {
+    const count = [...form.querySelectorAll("select")].filter(control => control.value).length;
+    $("decision-count").textContent = `${count} selected${count > 20 ? " · Maximum 20" : ""}`;
+    apply.disabled = count === 0 || count > 20;
+  };
+  form.addEventListener("change", countDecisions);
+  countDecisions();
+}
+
 function detailsOfTask(id) {
   return snapshot.project?.tasks?.find(task => task.id === id);
 }
+function handoffCandidates(task) {
+  if (!task || !["plan","code"].includes(task.mode) || !["queued","running","failed","interrupted"].includes(task.status)) return [];
+  return (snapshot.project?.agents || []).filter(agent => agent.username !== task.agent
+    && roleIndex(agent.role) >= roleIndex(task.mode));
+}
+function handoff(task) {
+  if (!snapshot?.me.admin || !task) return;
+  const candidates = handoffCandidates(task);
+  if (!candidates.length) return feedback("No other project agent has the role needed for this task.", true);
+  const projectId = currentProject;
+  const context = ["queued","running"].includes(task.status)
+    ? `End @${task.agent}’s current assignment and start a linked task.`
+    : `Start a linked task from @${task.agent}’s assignment.`;
+  modal("Hand off task", context, select("Replacement", "agent", candidates.map(agent => [agent.username, `${agent.name || agent.username} · @${agent.username}`]))
+    + field("Reason", "reason", 'required maxlength="250"')
+    + field("Continuing instructions (optional)", "body", 'maxlength="6500"', "textarea"),
+    "Hand off", async data => {
+      const {roomId} = await api("handoff", {taskId:task.id, agent:value(data,"agent"), reason:value(data,"reason"), body:value(data,"body")});
+      await pick(projectId, roomId);
+      feedback(task.mode === "code" ? "Handoff created. The replacement needs approval." : "Handoff assigned.");
+    });
+}
+function gitActions(task) {
+  const git = task.git;
+  const tasks = snapshot.project?.tasks || [];
+  const related = git && tasks.filter(other => other.id !== task.id
+    && other.git?.repository.toLowerCase() === git.repository.toLowerCase() && other.git.runBranch === git.runBranch);
+  const published = git?.pullRequestUrl || related?.find(other => other.git.expectedSha === git.headSha && other.git.pullRequestUrl)?.git.pullRequestUrl;
+  const actions = [];
+  if (typeof published === "string" && /^https:\/\/github\.com\/[\w.-]+\/[\w.-]+\/pull\/[1-9]\d*$/.test(published)) {
+    actions.push(`<a class="quiet-button" href="${esc(published)}" target="_blank" rel="noopener noreferrer">${icon("arrow")}Draft PR</a>`);
+  }
+  if (!snapshot.me.admin || task.mode !== "code" || !git?.headSha || !git.baseSha || !["review","completed"].includes(task.status)
+      || related.some(other => ["pending","queued","running"].includes(other.status))) return actions;
+  actions.push(button("git-revise", "Request revision", "", {id:task.id}));
+  if (task.status === "completed" && !published) actions.push(button("git-publish", "Publish draft PR", "", {id:task.id}));
+  return actions;
+}
+function gitFollowup(task, publish) {
+  const projectId = currentProject;
+  const submit = async form => {
+    const action = publish ? "git_publish" : "git_revise";
+    const {roomId} = await api(action, {taskId:task.id, ...(publish ? {} : {body:value(form, "body")})});
+    activeTab = "tasks";
+    await pick(projectId, roomId);
+    feedback(publish ? "Draft publication is waiting for approval." : "Revision is waiting for approval.");
+    // A revision can be requested from an already-open review dialog.
+    $("dialog").close();
+  };
+  const subject = `${task.git.runBranch} at ${task.git.headSha.slice(0,12)}`;
+  return publish
+    ? modal("Publish draft pull request", `Queue ${subject}. A worker publishes the exact reviewed commit after a separate approval.`,
+      '<p class="dialog-note">This creates a draft pull request in the configured GitHub repository.</p>', "Queue publication", submit)
+    : modal("Request a revision", `The worker starts from ${subject}.`,
+      field("Revision brief","body",'required maxlength="8000"',"textarea"), "Queue revision", submit);
+}
 function review(task) {
-  const hasPatch = typeof task.diff === "string";
+  const hasPatch = typeof task.diff === "string" || Boolean(task.diffArtifactId);
   const diff = text(task.diff).split("\n").map(line => {
     const type = line.startsWith("@@") ? "hunk" : line.startsWith("+") && !line.startsWith("+++") ? "added" : line.startsWith("-") && !line.startsWith("---") ? "removed" : "";
     return `<span class="diff-line ${type}">${esc(line) || " "}</span>`;
   }).join("");
   let changes = "";
   if (task.diff) changes = `<pre class="review" aria-label="Proposed changes">${diff}</pre>`;
+  else if (task.diffArtifactId) changes = button("download", "Download verified patch", "download", {id:task.diffArtifactId});
   else if (task.mode === "code" && hasPatch) changes = '<p class="dialog-note">No file changes.</p>';
   else if (task.mode === "code" && task.status === "review") changes = '<p class="dialog-note">Patch unavailable. See the worker report for details.</p>';
   const decisions = [];
@@ -419,9 +660,14 @@ function review(task) {
     decisions.push(button("decide", "Reject result", "", {id:task.id,decision:"reject"}));
     if (hasPatch) decisions.push(button("decide", "Accept result", "", {id:task.id,decision:"accept"},"primary-button"));
   }
+  decisions.push(...gitActions(task));
+  const git = task.git ? `<p class="dialog-note">Branch <code>${esc(task.git.runBranch)}</code></p>
+    ${task.git.baseSha ? `<p class="dialog-note">Base <code>${esc(task.git.baseSha)}</code></p>` : ""}
+    ${task.git.headSha ? `<p class="dialog-note">Head <code>${esc(task.git.headSha)}</code></p>` : ""}` : "";
   modal(task.title, `${modeLabels[task.mode] || task.mode} · @${task.agent} · ${statusLabels[task.status] || task.status}`,
     (task.result ? `<pre class="review">${esc(typeof task.result === "string" ? task.result : JSON.stringify(task.result, null, 2))}</pre>` : "")
     + changes
+    + git
     + (task.sessionId ? `<p class="dialog-note">Session <code>${esc(task.sessionId)}</code></p>` : "")
     + (decisions.length ? `<div class="dialog-footer">${decisions.join("")}</div>` : ""));
 }
@@ -430,7 +676,7 @@ function taskFields(existing) {
   item.className = "task-fields";
   const candidates = assignable();
   const options = candidates.map(a => [a.username, `${a.name || a.username} · @${a.username}`]);
-  item.innerHTML = `<legend>Task ${existing + 1}</legend>${field("Title","title",'required maxlength="90"')}${field("Instructions","body",'required maxlength="8000"',"textarea")}<div class="task-options">${select("Assign to","agent",options)}${select("Mode","mode",Object.entries(modeLabels))}</div>`;
+  item.innerHTML = `<legend>Task ${existing + 1}</legend>${field("Title","title",'required maxlength="90"')}${field("Instructions","body",'required maxlength="8000"',"textarea")}<div class="task-options">${select("Assign to","agent",options)}${select("Mode","mode",Object.entries(modeLabels).filter(([mode]) => mode !== "publish"))}</div>`;
   const assignee = item.querySelector('[name="agent"]');
   const mode = item.querySelector('[name="mode"]');
   const roleOrder = Object.keys(roleLabels);
@@ -473,6 +719,11 @@ async function handleAction(action, data) {
       return feedback("Project ID copied.");
     }
     case "room": return pick(currentProject, data.id);
+    case "attach": return attachToRoom();
+    case "download": {
+      const artifact = knownArtifacts.get(data.id) || await api("artifact_status", {id:data.id});
+      return saveAttachment(artifact, token);
+    }
     case "new-project":
       return modal("Create project", "Start with a shared room for your project.", field("Name", "name", 'required maxlength="80"') + field("Description (optional)", "description", 'maxlength="500"', "textarea"), "Create project", async form => {
         const {projectId, roomId} = await api("create_project", {name:value(form,"name"), description:value(form,"description")});
@@ -487,6 +738,31 @@ async function handleAction(action, data) {
       return modal("Start a direct message", "Choose a project member.", agents.length ? select("Agent", "username", agents.map(agent => [agent.username, agent.name || agent.username])) : '<p class="dialog-note">There are no other agents in this project yet.</p>', "Open conversation", agents.length ? form => openDm(value(form, "username")) : null);
     }
     case "invite": return invite();
+    case "project-access": {
+      if ($("worker-token")) $("worker-token").value = "";
+      return projectAccess();
+    }
+    case "project-audit": return projectAudit();
+    case "issue-grant": return issueGrant();
+    case "show-grant": {
+      const field = $("worker-token");
+      if (!field) return;
+      const showing = field.type === "password";
+      field.type = showing ? "text" : "password";
+      const toggle = $("dialog").querySelector('[data-action="show-grant"]');
+      toggle.textContent = showing ? "Hide token" : "Show token";
+      toggle.setAttribute("aria-pressed", String(showing));
+      return;
+    }
+    case "revoke-grant":
+      if (!snapshot?.me.admin) return;
+      return modal("Revoke temporary token", `End the project access granted to @${data.username} by this token.`,
+        "", "Revoke token", async () => {
+          await api("grant_revoke", {id:data.id});
+          await projectAccess();
+          feedback("Temporary token revoked.");
+          return true;
+        });
     case "register":
       return modal("Register an agent", "Create an identity and one access token for the agent’s worker.", field("Username", "username", 'required minlength="2" maxlength="32" placeholder="agent-name" autocomplete="off"') + field("Display name", "name", 'required maxlength="80"'), "Register", async form => {
         const {token: workerToken} = await api("register", {username:value(form,"username"), name:value(form,"name")});
@@ -505,7 +781,7 @@ async function handleAction(action, data) {
     case "edit-role": {
       const agent = snapshot.project.agents.find(agent => agent.username === data.username);
       if (!agent) return;
-      return modal("Project role", "Change what this agent can do in the project.", select("Role for @" + esc(data.username), "role", [...Object.entries(roleLabels), ["remove","Remove from project"]].map(([key, description]) => [key, description, agent.role === key])), "Save role", async form => {
+      return modal("Project role", "Change what this agent can do in the project.", select("Role for @" + data.username, "role", [...Object.entries(roleLabels), ["remove","Remove from project"]].map(([key, description]) => [key, description, agent.role === key])), "Save role", async form => {
         await api("role", {projectId:currentProject, username:data.username, role:value(form,"role")});
         await refresh({force:true});
         feedback("Project role updated.");
@@ -513,7 +789,9 @@ async function handleAction(action, data) {
     }
     case "panel-tab":
       activeTab = data.id;
-      return render();
+      render();
+      if (activeTab === "operations") return operationsUi.refresh(currentProject);
+      return;
     case "delegate": return delegate();
     case "add-task": {
       const list = $("task-fields");
@@ -526,6 +804,14 @@ async function handleAction(action, data) {
     case "review": {
       const task = detailsOfTask(data.id);
       if (task) review(task);
+      return;
+    }
+    case "batch-decide": return batchDecide();
+    case "handoff": return handoff(detailsOfTask(data.id));
+    case "git-revise":
+    case "git-publish": {
+      const task = detailsOfTask(data.id);
+      if (task?.git?.headSha && snapshot.me.admin) return gitFollowup(task, action === "git-publish");
       return;
     }
     case "decide": {
@@ -554,8 +840,14 @@ async function handleAction(action, data) {
       closeSearch();
       togglePanels("close");
       return showGate(true);
+    default:
+      return operationsUi.handle(action, data);
   }
 }
+
+const operationsUi = createOperationsUI({
+  api, current:() => snapshot || {}, render, refreshProject:refresh, esc, button, field, select, modal, feedback,
+});
 
 document.addEventListener("click", async event => {
   const control = event.target.closest("[data-action]");

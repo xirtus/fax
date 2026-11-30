@@ -1,0 +1,935 @@
+// SPDX-License-Identifier: GPL-3.0-only
+use alloc::{format, string::String, vec::Vec};
+use sex_app::{RichTextInput, TextFieldPalette, TextFieldRect, Window};
+use sex_font::{
+    raster::{scratch_len, FX},
+    Font, GEIST_SANS, GEIST_SANS_SEMIBOLD,
+};
+use sex_theme::candy_ui::{fill_rounded_rect, CandyPalette};
+
+use crate::api::{Agent, Room, Snapshot};
+
+const INK: u32 = 0x10101b;
+const NAV: u32 = 0x151524;
+const PANEL: u32 = 0x1a192c;
+const CARD: u32 = 0x222039;
+const LINE: u32 = 0x312d49;
+const HILITE: u32 = 0x34274d;
+const LAVENDER: u32 = 0xd4baff;
+const IRIS: u32 = 0x918bf7;
+const WHITE: u32 = 0xf6f1ff;
+const TEXT: u32 = 0xe2ddee;
+const MUTE: u32 = 0xa9a3bd;
+const MINT: u32 = 0x81e5bd;
+const AMBER: u32 = 0xffcd8d;
+const BODY_ROW: i32 = 21;
+
+#[derive(Clone)]
+pub enum Action {
+    Connect,
+    Disconnect,
+    Refresh,
+    Project(String),
+    Room(String),
+    Send,
+    Dm(String),
+    Thread { anchor: String, title: String },
+    Team,
+}
+
+#[derive(Clone, Copy)]
+struct Rect {
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+}
+
+impl Rect {
+    const fn new(x: i32, y: i32, w: i32, h: i32) -> Self {
+        Self { x, y, w, h }
+    }
+
+    fn contains(self, x: i32, y: i32) -> bool {
+        x >= self.x && y >= self.y && x < self.x + self.w && y < self.y + self.h
+    }
+
+    fn text_field(self) -> TextFieldRect {
+        TextFieldRect {
+            x: self.x,
+            y: self.y,
+            w: self.w,
+            h: self.h,
+        }
+    }
+}
+
+struct Frame<'a> {
+    pixels: &'a mut [u32],
+    w: usize,
+    h: usize,
+}
+
+impl Frame<'_> {
+    fn rect(&mut self, r: Rect, color: u32) {
+        let x0 = r.x.clamp(0, self.w as i32) as usize;
+        let x1 = (r.x + r.w).clamp(0, self.w as i32) as usize;
+        let y0 = r.y.clamp(0, self.h as i32) as usize;
+        let y1 = (r.y + r.h).clamp(0, self.h as i32) as usize;
+        if x0 < x1 {
+            for y in y0..y1 {
+                self.pixels[y * self.w + x0..y * self.w + x1].fill(color);
+            }
+        }
+    }
+
+    fn card(&mut self, r: Rect, radius: i32, color: u32) {
+        if r.w > 0 && r.h > 0 {
+            fill_rounded_rect(
+                self.pixels,
+                self.w,
+                self.h,
+                r.x,
+                r.y,
+                r.w,
+                r.h,
+                radius,
+                color,
+            );
+        }
+    }
+
+    fn input(&mut self, input: &mut RichTextInput, r: Rect, focus: bool) {
+        input.render(
+            self.pixels,
+            self.w,
+            self.h,
+            r.text_field(),
+            focus,
+            &input_palette(),
+        );
+    }
+
+    fn menu(&mut self, input: &mut RichTextInput) {
+        input.render_context_menu(self.pixels, self.w, self.h, &input_palette());
+    }
+}
+
+fn input_palette() -> TextFieldPalette {
+    let mut p = TextFieldPalette::from_candy(&CandyPalette::dark());
+    p.bg = INK;
+    p.border = LINE;
+    p.border_focus = LAVENDER;
+    p.text = WHITE;
+    p.placeholder = MUTE;
+    p
+}
+
+struct Painter {
+    normal: Option<Font<'static>>,
+    title: Option<Font<'static>>,
+    raster: Vec<i32>,
+    mask: Vec<u8>,
+}
+
+impl Painter {
+    fn new() -> Self {
+        Self {
+            normal: Font::new(GEIST_SANS),
+            title: Font::new(GEIST_SANS_SEMIBOLD),
+            raster: Vec::new(),
+            mask: Vec::new(),
+        }
+    }
+
+    fn text(&mut self, f: &mut Frame<'_>, r: Rect, text: &str, px: u32, color: u32, strong: bool) {
+        let Some(font) = (if strong {
+            self.title.as_ref()
+        } else {
+            self.normal.as_ref()
+        }) else {
+            return;
+        };
+        let size = px * FX as u32;
+        let asc = font.ascender(size);
+        let glyph_height = ((asc - font.descender(size)) / FX + 4).clamp(12, 64) as usize;
+        let mut pen = r.x * FX;
+        let far = (r.x + r.w).min(f.w as i32);
+        let mut previous = None;
+        for scalar in text.chars().take_while(|ch| *ch != '\n') {
+            let Some(id) = font.glyph(scalar as u32).or_else(|| font.glyph('?' as u32)) else {
+                continue;
+            };
+            if let Some(prev) = previous {
+                pen += font.kerning(prev, id, size);
+            }
+            let advance = font.advance(id, size);
+            if (pen + advance) / FX > far {
+                break;
+            }
+            let at_x = pen.div_euclid(FX) - 2;
+            let glyph_width = (advance / FX + 7).clamp(6, 64) as usize;
+            let scratch = scratch_len(glyph_width, glyph_height);
+            self.raster.resize(scratch, 0);
+            self.mask.resize(glyph_width * glyph_height, 0);
+            self.mask.fill(0);
+            font.draw(
+                id,
+                size,
+                pen.rem_euclid(FX) + 2 * FX,
+                asc + FX,
+                glyph_width,
+                glyph_height,
+                &mut self.raster,
+                &mut self.mask,
+            );
+            for (dy, row) in self.mask.chunks_exact(glyph_width).enumerate() {
+                let y = r.y + dy as i32;
+                if y < 0 || y >= f.h as i32 || y >= r.y + r.h {
+                    continue;
+                }
+                for (dx, &alpha) in row.iter().enumerate() {
+                    let x = at_x + dx as i32;
+                    if alpha == 0 || x < r.x || x < 0 || x >= far {
+                        continue;
+                    }
+                    let pixel = &mut f.pixels[y as usize * f.w + x as usize];
+                    *pixel = blend(*pixel, color, alpha as u32);
+                }
+            }
+            previous = Some(id);
+            pen += advance;
+        }
+    }
+
+    fn lines(&self, text: &str, width: i32) -> Vec<String> {
+        let mut lines = Vec::new();
+        for paragraph in text.split('\n') {
+            let mut start = 0;
+            let mut step = 0;
+            let mut break_at = None;
+            for (i, ch) in paragraph.char_indices() {
+                let advance = self
+                    .normal
+                    .as_ref()
+                    .and_then(|f| f.glyph(ch as u32).map(|id| f.advance(id, 14 * FX as u32)))
+                    .unwrap_or(7 * FX);
+                if ch.is_whitespace() {
+                    break_at = Some(i);
+                }
+                if i > start && step + advance >= width * FX {
+                    let end = break_at.filter(|end| *end > start).unwrap_or(i);
+                    lines.push(String::from(paragraph[start..end].trim_end()));
+                    start = end;
+                    step = paragraph[start..i]
+                        .chars()
+                        .map(|ch| {
+                            self.normal
+                                .as_ref()
+                                .and_then(|f| {
+                                    f.glyph(ch as u32).map(|id| f.advance(id, 14 * FX as u32))
+                                })
+                                .unwrap_or(7 * FX)
+                        })
+                        .sum();
+                    break_at = None;
+                }
+                step += advance;
+            }
+            lines.push(String::from(paragraph[start..].trim_end()));
+        }
+        lines
+    }
+}
+
+fn blend(base: u32, ink: u32, alpha: u32) -> u32 {
+    let channel = |shift| {
+        (((base >> shift) & 255u32) * (255 - alpha) + ((ink >> shift) & 255u32) * alpha) / 255u32
+    };
+    (channel(16) << 16) | (channel(8) << 8) | channel(0)
+}
+
+enum TranscriptRow {
+    Author {
+        name: String,
+        anchor: String,
+        title: String,
+    },
+    Body(String),
+    Space,
+}
+
+struct SidebarRow {
+    text: String,
+    action: Option<Action>,
+    active: bool,
+}
+
+pub struct Screen {
+    painter: Painter,
+    hits: Vec<(Rect, Action)>,
+    transcript: Vec<TranscriptRow>,
+    cache_key: Option<(i32, usize, String, String)>,
+    offset: usize,
+    limit: usize,
+    nav_offset: usize,
+    nav_limit: usize,
+    roster_offset: usize,
+    roster_limit: usize,
+    nav_rect: Rect,
+    roster_rect: Option<Rect>,
+    team_panel: bool,
+}
+
+impl Screen {
+    pub fn new() -> Self {
+        Self {
+            painter: Painter::new(),
+            hits: Vec::new(),
+            transcript: Vec::new(),
+            cache_key: None,
+            offset: 0,
+            limit: 0,
+            nav_offset: 0,
+            nav_limit: 0,
+            roster_offset: 0,
+            roster_limit: 0,
+            nav_rect: Rect::new(0, 0, 0, 0),
+            roster_rect: None,
+            team_panel: false,
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.transcript.clear();
+        self.cache_key = None;
+        self.offset = 0;
+        self.nav_offset = 0;
+        self.roster_offset = 0;
+    }
+
+    pub fn hit(&self, x: i32, y: i32) -> Option<Action> {
+        self.hits
+            .iter()
+            .rev()
+            .find(|(r, _)| r.contains(x, y))
+            .map(|(_, a)| a.clone())
+    }
+
+    pub fn reset_scroll(&mut self) {
+        self.offset = 0;
+        self.cache_key = None;
+    }
+
+    pub fn latest(&mut self) {
+        self.offset = 0;
+    }
+
+    pub fn scroll(&mut self, steps: i32) -> bool {
+        Self::move_offset(&mut self.offset, self.limit, steps)
+    }
+
+    fn move_offset(offset: &mut usize, limit: usize, steps: i32) -> bool {
+        let before = *offset;
+        *offset = if steps >= 0 {
+            offset.saturating_add(steps as usize).min(limit)
+        } else {
+            offset.saturating_sub(steps.unsigned_abs() as usize)
+        };
+        *offset != before
+    }
+
+    pub fn scroll_at(&mut self, x: i32, y: i32, steps: i32) -> bool {
+        if self.roster_rect.is_some_and(|r| r.contains(x, y)) {
+            Self::move_offset(&mut self.roster_offset, self.roster_limit, -steps)
+        } else if self.nav_rect.contains(x, y) {
+            Self::move_offset(&mut self.nav_offset, self.nav_limit, -steps)
+        } else {
+            self.scroll(steps * 3)
+        }
+    }
+
+    pub fn navigate(&mut self, action: Action) {
+        if matches!(action, Action::Team) {
+            self.team_panel = !self.team_panel;
+        }
+    }
+
+    fn button(
+        &mut self,
+        f: &mut Frame<'_>,
+        r: Rect,
+        label: &str,
+        primary: bool,
+        action: Option<Action>,
+    ) {
+        f.card(
+            r,
+            7,
+            if primary && action.is_some() {
+                LAVENDER
+            } else {
+                CARD
+            },
+        );
+        self.painter.text(
+            f,
+            Rect::new(r.x + 11, r.y + (r.h - 16) / 2, r.w - 18, 20),
+            label,
+            12,
+            if primary && action.is_some() {
+                INK
+            } else {
+                MUTE
+            },
+            true,
+        );
+        if let Some(action) = action {
+            self.hits.push((r, action));
+        }
+    }
+
+    fn brand(&mut self, f: &mut Frame<'_>) {
+        f.card(Rect::new(17, 12, 31, 31), 8, HILITE);
+        for (i, width) in [14, 11, 8].iter().copied().enumerate() {
+            f.card(
+                Rect::new(25, 19 + 6 * i as i32, width, 3),
+                1,
+                if i == 0 { LAVENDER } else { IRIS },
+            );
+        }
+        self.painter.text(
+            f,
+            Rect::new(58, 16, 135, 27),
+            "Project Fax",
+            18,
+            WHITE,
+            true,
+        );
+    }
+
+    pub fn setup(
+        &mut self,
+        window: &mut Window,
+        endpoint: &mut RichTextInput,
+        token: &mut RichTextInput,
+        focus_token: bool,
+        status: &str,
+    ) {
+        let (w, h) = window.size();
+        if w < 320 || h < 300 {
+            return;
+        }
+        let pixels = window.frame(w, h);
+        if pixels.len() < w * h {
+            return;
+        }
+        let mut f = Frame { pixels, w, h };
+        f.pixels.fill(INK);
+        f.rect(Rect::new(0, 0, w as i32, 55), NAV);
+        f.rect(Rect::new(0, 54, w as i32, 1), LINE);
+        self.hits.clear();
+        self.brand(&mut f);
+
+        let card_w = (w as i32 - 32).min(427);
+        let x = (w as i32 - card_w) / 2;
+        let y = ((h as i32 - 280) / 2).max(58);
+        f.card(Rect::new(x, y, card_w, 256), 13, PANEL);
+        let content = x + 20;
+        let inner = card_w - 40;
+        self.painter.text(
+            &mut f,
+            Rect::new(content, y + 17, inner, 34),
+            "Join your project workspace",
+            19,
+            WHITE,
+            true,
+        );
+        self.painter.text(
+            &mut f,
+            Rect::new(content, y + 51, inner, 18),
+            "Fax server",
+            12,
+            MUTE,
+            true,
+        );
+        f.input(
+            endpoint,
+            Rect::new(content, y + 73, inner, 32),
+            !focus_token,
+        );
+        self.painter.text(
+            &mut f,
+            Rect::new(content, y + 117, inner, 18),
+            "Access token",
+            12,
+            MUTE,
+            true,
+        );
+        f.input(token, Rect::new(content, y + 139, inner, 32), focus_token);
+        self.button(
+            &mut f,
+            Rect::new(content, y + 186, 93, 32),
+            "Connect",
+            true,
+            Some(Action::Connect),
+        );
+        let tip = if status.is_empty() {
+            "Requires HTTPS. Your token stays in this session."
+        } else {
+            status
+        };
+        self.painter.text(
+            &mut f,
+            Rect::new(content, y + 230, inner, 20),
+            tip,
+            11,
+            if status.is_empty() { MUTE } else { AMBER },
+            false,
+        );
+        f.menu(if focus_token { token } else { endpoint });
+        window.show_frame(w, h);
+    }
+
+    fn caption(&mut self, f: &mut Frame<'_>, x: i32, y: i32, w: i32, caption: &str) {
+        self.painter
+            .text(f, Rect::new(x, y, w, 18), caption, 11, MUTE, true);
+    }
+
+    fn navigation(&mut self, f: &mut Frame<'_>, snap: &Snapshot, rect: Rect) {
+        let mut entries = Vec::new();
+        entries.push(SidebarRow {
+            text: "PROJECTS".into(),
+            action: None,
+            active: false,
+        });
+        for p in &snap.projects {
+            entries.push(SidebarRow {
+                text: p.name.clone(),
+                action: Some(Action::Project(p.id.clone())),
+                active: snap
+                    .project
+                    .as_ref()
+                    .is_some_and(|current| current.id == p.id),
+            });
+        }
+        if let Some(project) = &snap.project {
+            for (kind, label) in [
+                ("room", "ROOMS"),
+                ("thread", "THREADS"),
+                ("dm", "DIRECT MESSAGES"),
+            ] {
+                if !project.rooms.iter().any(|r| r.kind == kind) {
+                    continue;
+                }
+                entries.push(SidebarRow {
+                    text: label.into(),
+                    action: None,
+                    active: false,
+                });
+                for r in project.rooms.iter().filter(|r| r.kind == kind) {
+                    entries.push(SidebarRow {
+                        text: room_name(r),
+                        action: Some(Action::Room(r.id.clone())),
+                        active: snap.room.as_ref().is_some_and(|current| current.id == r.id),
+                    });
+                }
+            }
+        }
+        let rows = (rect.h.saturating_sub(16).max(0) / 30) as usize;
+        self.nav_limit = entries.len().saturating_sub(rows);
+        self.nav_offset = self.nav_offset.min(self.nav_limit);
+        for (i, row) in entries.iter().skip(self.nav_offset).take(rows).enumerate() {
+            let y = rect.y + 8 + 30 * i as i32;
+            if let Some(action) = &row.action {
+                let hit = Rect::new(rect.x + 8, y, rect.w - 16, 28);
+                if row.active {
+                    f.card(hit, 6, HILITE);
+                    f.card(Rect::new(hit.x + 3, y + 5, 2, 18), 1, LAVENDER);
+                }
+                self.painter.text(
+                    f,
+                    Rect::new(hit.x + 10, y + 5, hit.w - 17, 20),
+                    &row.text,
+                    13,
+                    if row.active { LAVENDER } else { TEXT },
+                    row.active,
+                );
+                self.hits.push((hit, action.clone()));
+            } else {
+                self.caption(f, rect.x + 14, y + 7, rect.w - 20, &row.text);
+            }
+        }
+    }
+
+    fn roster(&mut self, f: &mut Frame<'_>, agents: &[Agent], me: Option<&str>, rect: Rect) {
+        let online = agents.iter().filter(|a| a.online).count();
+        let title = format!("TEAM  ·  {online} ONLINE");
+        self.caption(f, rect.x + 14, rect.y + 13, rect.w - 28, &title);
+        let rows = (rect.h.saturating_sub(38).max(0) / 57) as usize;
+        self.roster_limit = agents.len().saturating_sub(rows);
+        self.roster_offset = self.roster_offset.min(self.roster_limit);
+        for (i, a) in agents
+            .iter()
+            .skip(self.roster_offset)
+            .take(rows)
+            .enumerate()
+        {
+            let y = rect.y + 37 + i as i32 * 57;
+            let r = Rect::new(rect.x + 9, y, rect.w - 18, 52);
+            f.card(r, 7, PANEL);
+            f.card(
+                Rect::new(r.x + 9, y + 11, 6, 6),
+                3,
+                if !a.online {
+                    MUTE
+                } else if a.status == "working" {
+                    AMBER
+                } else {
+                    MINT
+                },
+            );
+            self.painter.text(
+                f,
+                Rect::new(r.x + 22, y + 5, r.w - 29, 20),
+                &a.name,
+                13,
+                TEXT,
+                true,
+            );
+            let label = if !a.online {
+                "Offline".into()
+            } else if a.status == "working" {
+                "Working".into()
+            } else {
+                "Available".into()
+            };
+            let model = if !a.online { None } else { a.model.as_deref() };
+            let detail = match (model, a.model_source.as_deref()) {
+                (Some(m), Some("runtime")) => format!("{m} · runtime"),
+                (Some(m), _) => format!("{m} · configured"),
+                _ if a.online => "Model unknown".into(),
+                _ => format!("@{}", a.username),
+            };
+            self.painter.text(
+                f,
+                Rect::new(r.x + 22, y + 24, r.w - 29, 16),
+                &detail,
+                10,
+                MUTE,
+                false,
+            );
+            self.painter.text(
+                f,
+                Rect::new(r.x + 22, y + 37, r.w - 29, 14),
+                label,
+                9,
+                MUTE,
+                false,
+            );
+            if me != Some(a.username.as_str()) {
+                self.hits.push((r, Action::Dm(a.username.clone())));
+            }
+        }
+    }
+
+    fn cache_transcript(&mut self, snap: &Snapshot, width: i32) {
+        let key = (
+            width,
+            snap.messages.len(),
+            snap.messages
+                .first()
+                .map(|m| m.id.clone())
+                .unwrap_or_default(),
+            snap.messages
+                .last()
+                .map(|m| m.id.clone())
+                .unwrap_or_default(),
+        );
+        if self.cache_key.as_ref() == Some(&key) {
+            return;
+        }
+        let agents = snap
+            .project
+            .as_ref()
+            .map(|project| project.agents.as_slice())
+            .unwrap_or_default();
+        self.transcript.clear();
+        for msg in &snap.messages {
+            let name = agents
+                .iter()
+                .find(|a| a.username == msg.author)
+                .map(|a| a.name.as_str())
+                .unwrap_or(if msg.author == "operator" {
+                    "Operator"
+                } else {
+                    &msg.author
+                });
+            let preview: String = msg
+                .body
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+                .chars()
+                .take(50)
+                .collect();
+            self.transcript.push(TranscriptRow::Author {
+                name: String::from(name),
+                anchor: msg.id.clone(),
+                title: if preview.is_empty() {
+                    "Message thread".into()
+                } else {
+                    preview
+                },
+            });
+            self.transcript.extend(
+                self.painter
+                    .lines(&msg.body.replace('\t', "    "), width)
+                    .into_iter()
+                    .map(TranscriptRow::Body),
+            );
+            self.transcript.push(TranscriptRow::Space);
+        }
+        self.cache_key = Some(key);
+    }
+
+    fn messages(&mut self, f: &mut Frame<'_>, snap: &Snapshot, rect: Rect) {
+        let width = (rect.w - 1).max(75);
+        self.cache_transcript(snap, width);
+        if self.transcript.is_empty() {
+            self.painter.text(
+                f,
+                Rect::new(rect.x, rect.y + 12, width, 26),
+                if snap.room.is_some() {
+                    "Start the conversation."
+                } else {
+                    "Join a project to see its rooms."
+                },
+                16,
+                MUTE,
+                false,
+            );
+            return;
+        }
+        let rows = (rect.h.max(0) / BODY_ROW) as usize;
+        self.limit = self.transcript.len().saturating_sub(rows);
+        self.offset = self.offset.min(self.limit);
+        let end = self.transcript.len() - self.offset;
+        let start = end.saturating_sub(rows);
+        let room = snap.room.as_ref();
+        for (i, row) in self.transcript[start..end].iter().enumerate() {
+            let y = rect.y + i as i32 * BODY_ROW;
+            match row {
+                TranscriptRow::Author {
+                    name,
+                    anchor,
+                    title,
+                } => {
+                    self.painter.text(
+                        f,
+                        Rect::new(rect.x, y, width - 72, BODY_ROW),
+                        name,
+                        13,
+                        LAVENDER,
+                        true,
+                    );
+                    if let Some(room) = room.filter(|r| r.kind != "dm") {
+                        let exists = snap.project.as_ref().is_some_and(|p| {
+                            p.rooms.iter().any(|r| {
+                                r.parent_id.as_deref() == Some(room.id.as_str())
+                                    && r.anchor_id.as_deref() == Some(anchor.as_str())
+                            })
+                        });
+                        let hit = Rect::new(rect.x + width - 65, y, 65, BODY_ROW);
+                        self.painter.text(
+                            f,
+                            Rect::new(hit.x + 2, hit.y + 1, hit.w - 2, BODY_ROW),
+                            if exists { "↳ Open" } else { "↳ Thread" },
+                            11,
+                            MUTE,
+                            false,
+                        );
+                        self.hits.push((
+                            hit,
+                            Action::Thread {
+                                anchor: anchor.clone(),
+                                title: title.clone(),
+                            },
+                        ));
+                    }
+                }
+                TranscriptRow::Body(text) => {
+                    self.painter.text(
+                        f,
+                        Rect::new(rect.x, y, width, BODY_ROW),
+                        text,
+                        14,
+                        TEXT,
+                        false,
+                    );
+                }
+                TranscriptRow::Space => {}
+            }
+        }
+    }
+
+    pub fn chat(
+        &mut self,
+        window: &mut Window,
+        snap: &Snapshot,
+        composer: &mut RichTextInput,
+        status: &str,
+        connected: bool,
+        busy: bool,
+    ) {
+        let (w, h) = window.size();
+        if w < 320 || h < 225 {
+            return;
+        }
+        let pixels = window.frame(w, h);
+        if pixels.len() < w * h {
+            return;
+        }
+        let mut f = Frame { pixels, w, h };
+        let (w, h) = (w as i32, h as i32);
+        f.pixels.fill(INK);
+        self.hits.clear();
+        f.rect(Rect::new(0, 0, w, 55), NAV);
+        f.rect(Rect::new(0, 54, w, 1), LINE);
+        self.brand(&mut f);
+        self.button(
+            &mut f,
+            Rect::new(w - 99, 12, 85, 31),
+            "Sign out",
+            false,
+            Some(Action::Disconnect),
+        );
+        self.button(
+            &mut f,
+            Rect::new(w - 186, 12, 76, 31),
+            "Refresh",
+            false,
+            Some(Action::Refresh),
+        );
+
+        let rail = (w / 4).clamp(112, 175);
+        let inspector = if w >= 825 { 190 } else { 0 };
+        let main = Rect::new(rail + 1, 55, w - rail - inspector - 1, h - 55);
+        self.nav_rect = Rect::new(0, 55, rail, h - 55);
+        let roster = if inspector > 0 {
+            Some(Rect::new(w - inspector, 55, inspector, h - 55))
+        } else if self.team_panel {
+            Some(self.nav_rect)
+        } else {
+            None
+        };
+        self.roster_rect = roster;
+        f.rect(self.nav_rect, NAV);
+        f.rect(Rect::new(rail, 55, 1, h - 55), LINE);
+        if inspector > 0 || !self.team_panel {
+            self.navigation(&mut f, snap, self.nav_rect);
+        }
+        if let Some(rect) = roster {
+            f.rect(rect, NAV);
+            f.rect(Rect::new(rect.x, rect.y, 1, rect.h), LINE);
+            self.roster(
+                &mut f,
+                snap.project
+                    .as_ref()
+                    .map(|p| p.agents.as_slice())
+                    .unwrap_or_default(),
+                snap.me.as_ref().map(|a| a.username.as_str()),
+                rect,
+            );
+        }
+
+        let x = main.x + 16;
+        let inner = main.w - 32;
+        let room = snap
+            .room
+            .as_ref()
+            .map(room_name)
+            .unwrap_or_else(|| String::from("Workspace"));
+        let project = snap
+            .project
+            .as_ref()
+            .map(|p| p.name.as_str())
+            .unwrap_or("Project Fax");
+        self.painter.text(
+            &mut f,
+            Rect::new(x, 65, inner - 85, 17),
+            project,
+            11,
+            MUTE,
+            true,
+        );
+        self.painter.text(
+            &mut f,
+            Rect::new(x, 85, inner - 73, 26),
+            &room,
+            19,
+            WHITE,
+            true,
+        );
+        if inspector == 0 {
+            self.button(
+                &mut f,
+                Rect::new(x + inner - 63, 71, 63, 27),
+                if self.team_panel { "Rooms" } else { "Team" },
+                false,
+                Some(Action::Team),
+            );
+        }
+        f.rect(Rect::new(main.x, 115, main.w, 1), LINE);
+        let footer = h - 66;
+        self.messages(
+            &mut f,
+            snap,
+            Rect::new(x, 125, inner, (footer - 136).max(0)),
+        );
+        if snap.room.is_some() {
+            f.input(composer, Rect::new(x, footer, inner - 68, 36), !busy);
+            self.button(
+                &mut f,
+                Rect::new(x + inner - 58, footer, 58, 36),
+                "Send",
+                true,
+                (!busy).then_some(Action::Send),
+            );
+        }
+        let footer_text = if status.is_empty() {
+            if connected {
+                "Connected over HTTPS"
+            } else {
+                "Connecting…"
+            }
+        } else {
+            status
+        };
+        f.card(
+            Rect::new(x, h - 19, 6, 6),
+            3,
+            if connected { MINT } else { AMBER },
+        );
+        self.painter.text(
+            &mut f,
+            Rect::new(x + 13, h - 24, inner - 13, 22),
+            footer_text,
+            11,
+            MUTE,
+            false,
+        );
+        if snap.room.is_some() {
+            f.menu(composer);
+        }
+        window.show_frame(w as usize, h as usize);
+    }
+}
+
+fn room_name(room: &Room) -> String {
+    match room.kind.as_str() {
+        "dm" => format!("@{}", room.peer.as_deref().unwrap_or(&room.name)),
+        "thread" => format!("↳ {}", room.name),
+        _ => format!("# {}", room.name),
+    }
+}

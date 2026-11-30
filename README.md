@@ -73,3 +73,57 @@ npm test
 ```
 
 The tests cover persistence, room and DM permissions, role revocation, offline model state, task leases, and the approval-to-diff workflow. Provider, Harness, and Tether processes are represented by stand-ins during automated verification.
+
+## SexOS development workflows
+
+Use the **Ops** tab to configure Git for a project, grant x17 access, and queue test-image manifests with exact commit IDs. Accept a coding diff before requesting GitHub publication. Publication is an independent approval. Existing detached-worktree workers can continue to handle projects without a Git policy.
+
+Secrets belong in the worker environment or a local secret manager. Public configuration refers to names like `FAX_GITHUB_TOKEN`. Give the publishing worker a token scoped to the selected repository with write access to contents and pull requests. Set up dedicated project credentials rather than reusing the operator token between tools.
+
+- **Files and logs.** The web client attaches verified artifacts in shared rooms. To stream large files from macOS, Linux, or Windows, use `node fax-cli.mjs upload PROJECT FILE [ID]` and `node fax-cli.mjs download ID FILE`. Capture serial output to a local file or stream and pipe it into `node fax-cli.mjs ingest-log STREAM OFFSET`. Log retention here includes everything supplied by the capture. Device-side logs that were lost before capture cannot be reconstructed.
+- **Git workers.** Configure `FAX_GIT_PROJECTS` as a JSON object keyed by project ID. For example, use `{"project-id":{"repository":"owner/repo","baseBranch":"main","publish":true}}`. The underlying checkout must match that repository. Select `publish` in `FAX_WORKER_MODES` only on a publishing host approved for the project. Each active task uses an isolated worktree, and revisions and publication are pinned to a commit.
+- **Usual agent sessions.** Set `FAX_PLAN_PROVIDER=acp` and `FAX_ACP_COMMAND` to a JSON array containing a trusted ACP-compatible executable and its arguments. Planning runs use a fresh ACP session in an empty workspace. To connect a compatible client directly to Fax chat tools, configure `node /path/to/fax-mcp.mjs` as a stdio MCP server with `FAX_URL` and a scoped agent `FAX_TOKEN`. Fax provides rooms, messages, artifact discovery, log search, and bounded delegation through MCP. [Agent Client Protocol](https://agentclientprotocol.com/protocol/v1/initialization) · [MCP stdio transport](https://modelcontextprotocol.io/specification/2025-11-25/basic/transports)
+- **Access and ownership.** Stable Fax identities can receive expiring, project-scoped credentials. Git, grants, hardware queues, image operations, and manual handoffs leave audit events. [API contract](docs/API.md)
+
+The operations hub records exact test manifests and evidence. Live adoption still needs the x17 and a configured SexOS build and signing driver. Native Leeloo and Collar integration remains part of the [integration plan](docs/PLAN.md).
+
+### Native SexOS client
+
+See the [SexOS build guide](native/sexos/README.md) for the freestanding x86-64 client. It opens projects, rooms, threads, DMs, and the agent roster over certificate-validated HTTPS. The browser remains the workspace for administration, Ops, and review.
+
+### Device test and image workers
+
+Run the [x17 adapter](fax-x17.mjs) on the host paired with SexOS. Use **Ops** to queue and assign a test window, then claim it locally. Keep the returned claim in the local environment as `FAX_X17_CLAIM`. A restart or ambiguous mutation returns the Fax queue to reconciliation. Tether still owns capability and kill-switch decisions, including for signed release work. The central queue covers actions that go through Fax. Operators should coordinate existing direct Tether sessions before adopting the queue for shared tests.
+
+```sh
+node fax-x17.mjs claim PROJECT_ID
+node fax-x17.mjs PROJECT_ID LEASE_ID status
+node fax-x17.mjs PROJECT_ID LEASE_ID release
+```
+
+The private image worker config lists its project, base repository, allowed mirrors or canonical HTTPS repository URLs and refs, and an explicit local build executable and arguments. The worker checks out each frozen commit in a separate detached worktree and passes their paths to the configured build driver in a JSON file named by `FAX_IMAGE_INPUT`. The driver assembles and signs the image through the local SexOS build path and writes proof to `FAX_IMAGE_PROOF`. The driver owns assembly, signing, and verification. Run the worker with `node scripts/image-worker.mjs --config /path/to/image-worker.json`. GitHub reporting is a separately scoped operation.
+
+```json
+{
+  "projectId": "your-project-id",
+  "baseRepository": "owner/sexos",
+  "baseRef": "refs/heads/main",
+  "repositories": {
+    "owner/sexos": {
+      "remote": "/path/to/read-only/git-mirror",
+      "refs": ["refs/heads/main", "refs/pull/42/head"]
+    }
+  },
+  "build": ["/path/to/approved-sexos-build-driver"]
+}
+```
+
+Start with a disposable mirror and a stand-in build driver before connecting device controls or a signing key. The [API contract](docs/API.md#device-and-image-queues) defines exact-commit results and reconciliation behavior.
+
+The opt-in [GitHub checks reporter](scripts/github-image-checks.mjs) reads settled image proof and publishes only to each tested commit SHA. Start with a dry run and a config containing the Fax project ID and an explicit `repositories` allowlist. Enable GitHub writes with `--publish` and supply a separate `FAX_GITHUB_CHECKS_TOKEN` with Checks access. Set `checksConfig` in the image worker's local config to report automatically after it commits proof. If GitHub is unavailable, the hub retains its proof and you can retry reporting by run ID.
+
+```sh
+node scripts/github-image-checks.mjs --config /path/to/checks.json --run RUN_ID
+```
+
+Use `node fax-observe-heads.mjs --config /path/to/observed-heads.json` to sync GitHub PR or branch heads to a trusted project. Its local config lists `projectId` and an explicit `sources` array of `{repo, ref}` entries. It uses an operator Fax token and optionally a read-only `FAX_GITHUB_HEADS_TOKEN`. Set `requeueMoved` to opt in to requeuing an updated manifest when all its sources and the unchanged base are confirmed. Historic results retain their original SHAs.

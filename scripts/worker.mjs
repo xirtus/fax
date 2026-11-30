@@ -1,12 +1,14 @@
 #!/usr/bin/env node
 
-import { spawn } from 'node:child_process'
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { mkdir, mkdtemp, realpath } from 'node:fs/promises'
 import { homedir, hostname } from 'node:os'
-import { isAbsolute, join, relative, sep } from 'node:path'
+import { isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
-import { fileURLToPath } from 'node:url'
+import { pathToFileURL } from 'node:url'
+import { readAcpCommand, runAcpPlan } from './acp-plan.mjs'
+import { launchWorkerChild, stopWorkerChild, workerChildEnvironment } from './child-process.mjs'
+import { prepareRun, promoteRun, publishRun, readGitPolicies, recordRun } from './git-run.mjs'
 
 const pollMs = 2500
 const heartbeatMs = 10_000
@@ -14,7 +16,7 @@ const maxResult = 12_000
 const maxDiff = 90_000
 const subprocessLimit = 8 * 1024 * 1024
 const maxDelegations = 5
-const knownModes = new Set(['plan', 'code', 'device'])
+const knownModes = new Set(['plan', 'code', 'device', 'publish'])
 const deviceMethods = new Set(['status', 'sysinfo'])
 const cancelled = new AbortController()
 
@@ -52,7 +54,7 @@ function settings(env, args) {
   if (!env.FAX_TOKEN) throw new Error('Set FAX_TOKEN to a registered agent token')
   const modes = [...new Set((env.FAX_WORKER_MODES || 'plan').split(',').map(mode => mode.trim()))]
   if (modes.some(mode => !knownModes.has(mode))) {
-    throw new Error('FAX_WORKER_MODES accepts plan, code, device, or a comma-separated combination')
+    throw new Error('FAX_WORKER_MODES accepts plan, code, device, publish, or a comma-separated combination')
   }
   const planProvider = env.FAX_PLAN_PROVIDER || 'openai'
   const providers = {
@@ -62,25 +64,36 @@ function settings(env, args) {
   }
   let plan
   if (modes.includes('plan')) {
-    if (!Object.hasOwn(providers, planProvider)) {
-      throw new Error('FAX_PLAN_PROVIDER accepts openai, anthropic, or gemini')
-    }
-    if (!env.FAX_PLAN_MODEL?.trim() || env.FAX_PLAN_MODEL.length > 180) {
+    const model = env.FAX_PLAN_MODEL?.trim()
+    if (model?.length > 180 || (!model && planProvider !== 'acp')) {
       throw new Error('Set FAX_PLAN_MODEL to the requested model ID (180 characters maximum)')
     }
-    const base = endpoint(env.FAX_PLAN_BASE_URL || providers[planProvider][0], 'FAX_PLAN_BASE_URL')
-    const credentialEndpoint = planProvider === 'openai'
-      ? 'https://api.openai.com/v1'
-      : providers[planProvider][0]
-    const defaultKey = base === credentialEndpoint ? providers[planProvider][1] : undefined
-    plan = { provider: planProvider, base, key: env.FAX_PLAN_API_KEY || defaultKey, model: env.FAX_PLAN_MODEL }
+    if (planProvider === 'acp') {
+      plan = { provider: 'acp', command: readAcpCommand(env.FAX_ACP_COMMAND), model }
+    } else {
+      if (!Object.hasOwn(providers, planProvider)) {
+        throw new Error('FAX_PLAN_PROVIDER accepts openai, anthropic, gemini, or acp')
+      }
+      const base = endpoint(env.FAX_PLAN_BASE_URL || providers[planProvider][0], 'FAX_PLAN_BASE_URL')
+      const credentialEndpoint = planProvider === 'openai'
+        ? 'https://api.openai.com/v1'
+        : providers[planProvider][0]
+      const defaultKey = base === credentialEndpoint ? providers[planProvider][1] : undefined
+      plan = { provider: planProvider, base, key: env.FAX_PLAN_API_KEY || defaultKey, model }
+    }
   }
-  const workspaces = modes.includes('code') ? JSON.parse(env.FAX_WORKSPACES || '{}') : {}
-  if (modes.includes('code') && (!workspaces || typeof workspaces !== 'object' ||
+  const usesCheckout = modes.includes('code') || modes.includes('publish')
+  const workspaces = usesCheckout ? JSON.parse(env.FAX_WORKSPACES || '{}') : {}
+  if (usesCheckout && (!workspaces || typeof workspaces !== 'object' ||
       Array.isArray(workspaces) || Object.values(workspaces).length === 0 || Object.values(workspaces).some(
         path => typeof path !== 'string' || !isAbsolute(path),
       ))) {
     throw new Error('Set FAX_WORKSPACES to a JSON object mapping project IDs to absolute repository paths')
+  }
+  const gitPolicies = readGitPolicies(usesCheckout ? env.FAX_GIT_PROJECTS : undefined, env, workspaces)
+  const publishProjectIds = [...gitPolicies].filter(([, policy]) => policy.publish && policy.token).map(([id]) => id)
+  if (modes.includes('publish') && publishProjectIds.length === 0) {
+    throw new Error('Publish mode needs a project policy with publish enabled and a scoped GitHub token')
   }
   const controlPort = Number(env.FAX_TETHER_CONTROL_PORT || '7179')
   if (modes.includes('device') && (!Number.isInteger(controlPort) || controlPort < 1 || controlPort > 65535)) {
@@ -94,6 +107,8 @@ function settings(env, args) {
     device: env.FAX_DEVICE_LABEL || hostname(),
     modes,
     workspaces,
+    gitPolicies,
+    publishProjectIds,
     worktreeRoot: env.FAX_WORKTREE_ROOT || join(homedir(), '.project-fax', 'worktrees'),
     username,
     controlPort,
@@ -136,26 +151,15 @@ function api(config, action, fields = {}, signal = cancelled.signal) {
 async function run(bin, args, { cwd, input, signal, timeout = 60_000, env = {} }) {
   const scoped = AbortSignal.any([signal, AbortSignal.timeout(timeout)])
   scoped.throwIfAborted()
-  const group = process.platform !== 'win32'
-  const child = spawn(bin, args, { cwd, env, detached: group, stdio: ['pipe', 'pipe', 'pipe'] })
+  const child = launchWorkerChild(bin, args, { cwd, env })
   const stdout = []
   const stderr = []
   let length = 0
   let stopped
-  let force
-  function terminate(killSignal) {
-    try {
-      if (child.pid && group) process.kill(-child.pid, killSignal)
-      else child.kill(killSignal)
-    } catch (error) {
-      if (error.code !== 'ESRCH') throw error
-    }
-  }
   function stop(reason) {
     if (stopped) return
     stopped = reason
-    terminate('SIGTERM')
-    if (group) force = setTimeout(() => terminate('SIGKILL'), 1000)
+    stopWorkerChild(child)
   }
   function collect(chunks) {
     return chunk => {
@@ -177,26 +181,23 @@ async function run(bin, args, { cwd, input, signal, timeout = 60_000, env = {} }
       child.once('close', resolve)
     })
     if (stopped) throw stopped
-    return { code, stdout: Buffer.concat(stdout).toString(), stderr: Buffer.concat(stderr).toString() }
+    return { code, stdout: Buffer.concat(stdout), stderr: Buffer.concat(stderr).toString() }
   } finally {
     scoped.removeEventListener('abort', onAbort)
-    if (force) {
-      clearTimeout(force)
-      terminate('SIGKILL')
-    }
   }
 }
 
-function childEnvironment() {
-  // Worker credentials and inherited Git routing must not enter the coding workspace.
-  return Object.fromEntries(Object.entries(process.env).filter(([key]) =>
-    !/^(FAX_|GIT_)/i.test(key)))
-}
+const deepSeekEnvironment = [
+  'DSH_HOME', 'DEEPSEEK_API_KEY', 'DEEPSEEK_BASE_URL', 'DEEPSEEK_API_BASE',
+]
 
-async function git(cwd, args, signal) {
-  const result = await run('git', args, { cwd, signal, env: childEnvironment() })
-  if (result.code !== 0) throw new Error(`git ${args[0]} failed: ${bound(result.stderr.trim(), 500)}`)
-  return result.stdout
+async function git(cwd, args, signal, { env = {}, hideError = false, raw = false } = {}) {
+  const result = await run('git', args, { cwd, signal, env: { ...workerChildEnvironment(), ...env } })
+  if (result.code !== 0) {
+    if (hideError) throw new Error('Git could not publish the reviewed commit. Verify access and the remote branch.')
+    throw new Error(`git ${args[0]} failed: ${bound(result.stderr.trim(), 500)}`)
+  }
+  return raw ? result.stdout : result.stdout.toString('utf8')
 }
 
 function textParts(parts) {
@@ -204,16 +205,10 @@ function textParts(parts) {
     .map(part => part.text).join('')
 }
 
-async function plan(config, task, signal) {
-  const { provider, base, model, key } = config.plan
-  const assignment = JSON.stringify({
-    title: task.title,
-    assignment: task.body,
-    conversation: (task.context ?? []).slice(-12).map(({ author, body }) => ({
-      author, body: bound(body, 2500),
-    })),
-    roster: (task.roster ?? []).map(({ username, role, online }) => ({ username, role, online })),
-  })
+async function askPlan({ provider, base, command, model, key }, assignment, signal) {
+  if (provider === 'acp') {
+    return runAcpPlan(command, `${planningInstructions}\n\nAssignment data:\n${assignment}`, { env: workerChildEnvironment(), signal })
+  }
   let url
   let body
   let headers
@@ -243,10 +238,23 @@ async function plan(config, task, signal) {
   }
   const response = await requestJson(url, body, headers, AbortSignal.any([signal, AbortSignal.timeout(180_000)]))
   const [text, observedModel] = read(response)
+  return { text, model: observedModel }
+}
+
+async function plan(config, task, signal) {
+  const assignment = JSON.stringify({
+    title: task.title,
+    assignment: task.body,
+    conversation: (task.context ?? []).slice(-12).map(({ author, body }) => ({
+      author, body: bound(body, 2500),
+    })),
+    roster: (task.roster ?? []).map(({ username, role, online }) => ({ username, role, online })),
+  })
+  const { text, model, sessionId } = await askPlan(config.plan, assignment, signal)
   if (typeof text !== 'string' || !text.trim()) throw new Error('The planning provider returned no answer')
-  const presence = typeof observedModel === 'string' && observedModel.trim()
-    ? { model: bound(observedModel.trim(), 100), modelSource: 'runtime' }
-    : { model, modelSource: 'configured' }
+  const presence = typeof model === 'string' && model.trim()
+    ? { model: bound(model.trim(), 180), modelSource: 'runtime' }
+    : configuredPresence(config)
   const { result, tasks } = extractPlan(text, task.roster ?? [], task.agent)
   let note = ''
   if (tasks.length) {
@@ -258,7 +266,7 @@ async function plan(config, task, signal) {
       note += tasks.map(item => `- @${item.agent} · ${item.title}`).join('\n')
     }
   }
-  return { ok: true, result: bound(result, maxResult - note.length) + note, ...presence }
+  return { ok: true, result: bound(result, maxResult - note.length) + note, sessionId, ...presence }
 }
 
 function extractPlan(text, roster, currentAgent) {
@@ -300,12 +308,80 @@ function parseDsh(output) {
   return { sessionId: final?.sessionId ?? session?.sessionId, final }
 }
 
+function retryableUpload(error) {
+  return error instanceof TypeError || error?.name === 'TimeoutError' ||
+    /returned HTTP (409|429|5[0-9]{2})$/.test(error?.message)
+}
+
+async function uploadPatch(config, task, contents, signal) {
+  const sha256 = createHash('sha256').update(contents).digest('hex')
+  const name = /^[a-f0-9-]{36}$/.test(task.id) ? `review-${task.id}.patch` : 'review.patch'
+  const metadata = { projectId: task.projectId, name, size: contents.length, sha256 }
+  const first = await api(config, 'artifact_begin', metadata, signal)
+  const id = first?.id
+  function verify(item, minOffset, maxOffset) {
+    if (!/^[a-f0-9-]{36}$/.test(id) || item?.id !== id || item.projectId !== task.projectId ||
+        item.size !== contents.length || item.sha256 !== sha256 ||
+        !Number.isSafeInteger(item.offset) || item.offset < minOffset || item.offset > maxOffset ||
+        (item.complete && item.offset !== contents.length)) {
+      throw new Error('The hub returned unexpected review patch upload state')
+    }
+    return item
+  }
+  verify(first, 0, 0)
+  const path = `${config.url.slice(0, -4)}/artifacts/${id}`
+  const status = () => api(config, 'artifact_status', { id }, signal)
+  const maxChunk = 512 * 1024
+  let offset = 0
+  let retries = 0
+  while (offset < contents.length) {
+    const body = contents.subarray(offset, offset + maxChunk)
+    const expectedOffset = offset + body.length
+    try {
+      const response = await fetch(path, { method: 'PUT', body, redirect: 'error',
+        signal: AbortSignal.any([signal, AbortSignal.timeout(20_000)]),
+        headers: { authorization: `Bearer ${config.token}`, 'content-type': 'application/octet-stream',
+          'content-length': String(body.length), 'upload-offset': String(offset) },
+      })
+      if (!response.ok) {
+        await response.body?.cancel()
+        throw new Error(`Patch upload returned HTTP ${response.status}`)
+      }
+      offset = verify(await response.json(), expectedOffset, expectedOffset).offset
+      retries = 0
+    } catch (error) {
+      signal.throwIfAborted()
+      if (!retryableUpload(error) || retries >= 2) throw error
+      retries += 1
+      await sleep(200 * retries, undefined, { signal })
+      const observed = verify(await status(), offset, expectedOffset)
+      if (observed.offset > offset) retries = 0
+      offset = observed.offset
+    }
+  }
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    try {
+      const complete = verify(await api(config, 'artifact_complete', { id }, signal), contents.length, contents.length)
+      if (!complete.complete) throw new Error('The hub did not verify the complete review patch')
+      return id
+    } catch (error) {
+      signal.throwIfAborted()
+      if (!retryableUpload(error) || attempt === 2) throw error
+      await sleep(200 * (attempt + 1), undefined, { signal })
+      if (verify(await status(), contents.length, contents.length).complete) return id
+    }
+  }
+}
+
 async function code(config, task, signal) {
   if (!Object.hasOwn(config.workspaces, task.projectId)) {
     throw new Error(`No local checkout mapped for project ${task.projectId}`)
   }
   const checkout = await realpath(config.workspaces[task.projectId])
-  const base = (await git(checkout, ['rev-parse', 'HEAD'], signal)).trim()
+  const gitPolicy = config.gitPolicies.get(task.projectId)
+  if (gitPolicy && !task.git) throw new Error('This project requires a hub Git run assignment')
+  const gitRun = task.git ? await prepareRun(git, checkout, gitPolicy, task.git, signal) : null
+  const base = gitRun?.startSha ?? (await git(checkout, ['rev-parse', 'HEAD'], signal)).trim()
   const top = await realpath((await git(checkout, ['rev-parse', '--show-toplevel'], signal)).trim())
   await mkdir(config.worktreeRoot, { recursive: true, mode: 0o700 })
   const root = await realpath(config.worktreeRoot)
@@ -315,7 +391,9 @@ async function code(config, task, signal) {
   }
   const holder = await mkdtemp(join(root, 'fax-'))
   const worktree = join(holder, 'worktree')
-  await git(checkout, ['-c', 'core.hooksPath=/dev/null', 'worktree', 'add', '--detach', worktree, base], signal)
+  const hooks = join(holder, 'hooks')
+  await mkdir(hooks)
+  await git(checkout, ['-c', `core.hooksPath=${hooks}`, 'worktree', 'add', '--detach', worktree, base], signal)
   // Supply the approved task only. Room messages cannot expand the work an operator approved.
   const input = [
     'Complete the approved task in this isolated worktree. Leave changes for review.',
@@ -328,22 +406,42 @@ async function code(config, task, signal) {
   try {
     const execution = await run(config.dsh, ['headless', '--permission-mode', 'workspace-write',
       '--approval-policy', 'never', '--json', '-'], {
-      cwd: worktree, input, signal, timeout: 30 * 60_000, env: childEnvironment(),
+      cwd: worktree, input, signal, timeout: 30 * 60_000, env: workerChildEnvironment(deepSeekEnvironment),
     })
-    reported = parseDsh(execution.stdout)
+    reported = parseDsh(execution.stdout.toString('utf8'))
     if (execution.code !== 0 || reported.final?.reason?.kind !== 'completed') {
       const reason = reported.final?.reason?.kind ??
         (execution.code === 0 ? 'no completed final event' : `exit status ${execution.code}`)
       return { ok: false, sessionId: reported.sessionId, result: `DeepSeek Harness did not complete (${reason}). Review the retained worker worktree.` }
     }
-    await git(worktree, ['add', '--intent-to-add', '--', '.'], signal)
-    const diff = await git(worktree, ['diff', '--no-ext-diff', '--no-textconv', '--binary', base, '--', '.'], signal)
-    const sessionId = reported.sessionId
+    let output
+    if (gitRun) {
+      output = await recordRun(git, worktree, gitRun, task.id, signal)
+    } else {
+      await git(worktree, ['add', '--intent-to-add', '--', '.'], signal)
+      output = { patch: await git(worktree, ['diff', '--no-ext-diff', '--no-textconv', '--binary', base, '--', '.'],
+        signal, { raw: true }) }
+    }
+    const { patch, metadata } = output
+    const localCommit = gitRun
+      ? () => promoteRun(git, checkout, gitRun, task.id, metadata.headSha, AbortSignal.timeout(15_000))
+      : undefined
+    const resultMetadata = { sessionId: reported.sessionId, git: metadata, localCommit }
     const summary = reported.final.text?.trim() || 'DeepSeek Harness completed the approved task.'
-    const result = diff.length > maxDiff
-      ? `${bound(summary, maxResult - 120)}\n\nThe patch exceeds the chat limit. The full diff is in the retained worker worktree.`
-      : bound(summary, maxResult)
-    return { ok: true, result, ...(diff.length <= maxDiff ? { diff } : {}), sessionId }
+    if (patch.length <= maxDiff) {
+      const diff = patch.toString('utf8')
+      if (Buffer.from(diff).equals(patch)) return { ok: true, result: bound(summary, maxResult), diff, ...resultMetadata }
+    }
+    try {
+      const diffArtifactId = await uploadPatch(config, task, patch, signal)
+      const result = `${bound(summary, maxResult - 100)}\n\nThe full patch is attached for review.`
+      return { ok: true, result, diffArtifactId, ...resultMetadata }
+    } catch (error) {
+      signal.throwIfAborted()
+      console.error(`Could not attach patch for ${task.id}: ${error.message}`)
+      const result = `${bound(summary, maxResult - 100)}\n\nThe patch upload did not finish. The full diff is in the retained worker worktree.`
+      return { ok: true, result, ...resultMetadata }
+    }
   } finally {
     console.info(`Retained coding worktree for task ${task.id}: ${worktree}`)
   }
@@ -354,20 +452,28 @@ async function device(config, task, signal) {
   if (!deviceMethods.has(method)) throw new Error('Device tasks accept exactly status or sysinfo')
   const response = await run(config.tether, ['call', method, '{}', '--control-port',
     String(config.controlPort), '--caller', task.agent || config.username], {
-    signal, timeout: 35_000, env: childEnvironment(),
+    signal, timeout: 35_000, env: workerChildEnvironment(),
   })
-  if (response.code !== 0 || !response.stdout.trim()) {
+  const text = response.stdout.toString('utf8')
+  if (response.code !== 0 || !text.trim()) {
     throw new Error(`Tether ${method} failed on this worker (exit status ${response.code})`)
   }
-  const result = JSON.parse(response.stdout)
+  const result = JSON.parse(text)
   if (result?.error) throw new Error(`Tether ${method} returned an error`)
   return { ok: true, result: bound(JSON.stringify(result?.result ?? result, null, 2), maxResult) }
 }
 
-const adapters = { plan, code, device }
+async function publish(config, task, signal) {
+  const policy = config.gitPolicies.get(task.projectId)
+  const checkout = await realpath(config.workspaces[task.projectId])
+  const metadata = await publishRun(git, checkout, policy, task, signal)
+  return { ok: true, result: 'Published the reviewed commit to a draft GitHub pull request.', git: metadata }
+}
+
+const adapters = { plan, code, device, publish }
 
 function configuredPresence(config) {
-  return config.plan ? { model: config.plan.model, modelSource: 'configured' } : { model: null }
+  return config.plan?.model ? { model: config.plan.model, modelSource: 'configured' } : { model: null }
 }
 
 async function work(config, task) {
@@ -394,8 +500,16 @@ async function work(config, task) {
     await renewal
   }
   signal.throwIfAborted()
-  await api(config, 'finish', { ...claim, ...output }, signal)
-  return output.ok
+  const { localCommit, ...report } = output
+  const acknowledgement = await api(config, 'finish', { ...claim, ...report }, signal)
+  if (localCommit && acknowledgement.status === 'review') {
+    try {
+      await localCommit()
+    } catch (error) {
+      console.error(`Review saved for ${task.id}. Its prepared commit is retained for the next revision: ${error.message}`)
+    }
+  }
+  return report.ok
 }
 
 async function main() {
@@ -407,7 +521,7 @@ async function main() {
     try {
       await api(config, 'heartbeat', { device: config.device, status: 'idle', ...activePresence })
       const { task } = await api(config, 'claim', {
-        modes: config.modes, codeProjectIds: Object.keys(config.workspaces),
+        modes: config.modes, codeProjectIds: Object.keys(config.workspaces), publishProjectIds: config.publishProjectIds,
       })
       if (task) {
         const ok = await work(config, task)
@@ -430,7 +544,7 @@ async function main() {
   } while (!config.once && !cancelled.signal.aborted)
 }
 
-if (process.argv[1] === fileURLToPath(import.meta.url)) {
+if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
   if (process.argv.length === 3 && ['--help', '-h'].includes(process.argv[2])) {
     console.log('Usage: node scripts/worker.mjs [--once]')
   } else {

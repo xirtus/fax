@@ -24,8 +24,4 @@ jobs:
           node --check public/app.js
           node scripts/worker.mjs --help
       - name: Run the test suite
-        if: runner.os != 'Windows'
         run: npm test
-      - name: Run hub tests on Windows
-        if: runner.os == 'Windows'
-        run: node --test test/store.test.mjs
