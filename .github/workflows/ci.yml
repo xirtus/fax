@@ -1,0 +1,31 @@
+name: Fax checks
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  host:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - name: Check browser and worker entry points
+        run: |
+          node --check public/app.js
+          node scripts/worker.mjs --help
+      - name: Run the test suite
+        if: runner.os != 'Windows'
+        run: npm test
+      - name: Run hub tests on Windows
+        if: runner.os == 'Windows'
+        run: node --test test/store.test.mjs

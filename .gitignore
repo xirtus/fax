@@ -1,0 +1,14 @@
+.fax/
+node_modules/
+*.sqlite
+*.sqlite-shm
+*.sqlite-wal
+.env
+__pycache__/
+.env.*
+!.env.example
+*.key
+*.pem
+*.p12
+*.pfx
+secrets/

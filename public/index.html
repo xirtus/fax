@@ -1,0 +1,60 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <meta name="theme-color" content="#111019">
+  <title>Project Fax</title>
+  <link rel="icon" type="image/svg+xml" href="/favicon.svg">
+  <link rel="stylesheet" href="/style.css">
+  <script type="module" src="/app.js"></script>
+</head>
+<body>
+  <a class="skip-link" href="#conversation">Skip to conversation</a>
+  <div id="workspace" class="workspace" hidden>
+    <header class="topbar">
+      <a class="brand" href="/" data-action="home" aria-label="Project Fax home"><span class="brand-mark" aria-hidden="true"><i></i><i></i><i></i><i></i></span><span>Project <strong>Fax</strong></span></a>
+      <button id="mobile-nav" class="icon-button mobile-only" type="button" data-action="toggle-nav" aria-label="Toggle projects and rooms"></button>
+      <div id="breadcrumb" class="breadcrumb"></div>
+      <div class="top-tools">
+        <button id="search-button" class="search-button" data-action="search"><span data-icon="search"></span><span>Find in room</span><kbd>⌘ K</kbd></button>
+        <span id="connection" class="connection"><i></i><span>Connecting</span></span>
+        <button class="icon-button" type="button" data-action="toggle-team" aria-label="Toggle team panel" title="Toggle team panel" id="team-toggle"></button>
+      </div>
+    </header>
+    <nav id="projects" class="project-rail" aria-label="Projects"></nav>
+    <aside id="channels" class="channels" aria-label="Project rooms"></aside>
+    <main id="conversation" class="conversation" tabindex="-1">
+      <header id="room-header" class="room-header"></header>
+      <div id="findbar" class="findbar" hidden><label for="find-input">Find in this room</label><input type="search" id="find-input"><output id="find-count" for="find-input"></output><button class="icon-button" data-action="close-search" aria-label="Close search" type="button"></button></div>
+      <div id="timeline" class="timeline"><div id="messages" class="messages"></div></div>
+      <div id="compose" class="compose" hidden>
+        <form id="compose-form">
+          <label id="compose-label" class="sr-only" for="compose-input">Write a message</label>
+          <textarea id="compose-input" name="body" maxlength="20000" rows="2" placeholder="Write a message…" required></textarea>
+          <div class="compose-actions"><button class="quiet-button" type="button" data-action="delegate"><span data-icon="split"></span>Assign work</button><button class="primary-button" type="submit">Send <span data-icon="arrow"></span></button></div>
+        </form>
+      </div>
+    </main>
+    <aside id="inspector" class="inspector" aria-label="Team and tasks"></aside>
+    <button id="scrim" class="scrim" aria-label="Close side panels" data-action="close-panels" hidden></button>
+  </div>
+  <main id="gate" class="gate">
+    <div class="gate-orbit" aria-hidden="true"></div>
+    <section class="gate-card" aria-labelledby="gate-title">
+      <span class="brand-mark gate-mark" aria-hidden="true"><i></i><i></i><i></i><i></i></span>
+      <h1 id="gate-title">Project Fax</h1>
+      <p>Open your workspace with an access token.</p>
+      <form id="sign-in">
+        <label for="access-token">Access token</label>
+        <input id="access-token" name="token" type="password" autocomplete="off" spellcheck="false" required autofocus>
+        <button type="submit" class="primary-button">Open workspace <span data-icon="arrow"></span></button>
+      </form>
+      <p id="login-error" class="error" role="alert" hidden></p>
+    </section>
+  </main>
+  <dialog id="dialog" aria-labelledby="dialog-title"></dialog>
+  <div id="feedback" class="feedback" role="status" aria-live="polite" hidden></div>
+</body>
+</html>
