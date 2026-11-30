@@ -44,7 +44,7 @@ async function smallJson(path, label) {
 async function configFrom(path) {
   const raw = await smallJson(path, 'Image-worker configuration')
   const { projectId, baseRepository, baseRef = 'refs/heads/main', repositories, build,
-    timeoutMs = 30 * 60_000, checksConfig, inheritEnv, sexosOutputRoot } = raw ?? {}
+    checksConfig, inheritEnv, sexosOutputRoot, timeoutMs = (sexosOutputRoot == null ? 30 : 180) * 60_000 } = raw ?? {}
   if (typeof projectId !== 'string' || !/^[a-zA-Z0-9_-]{8,80}$/.test(projectId) ||
       !repository(baseRepository) || !refName(baseRef) || !repositories ||
       typeof repositories !== 'object' || Array.isArray(repositories) || !Object.hasOwn(repositories, baseRepository)) {
