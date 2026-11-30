@@ -2,13 +2,13 @@ import { createHash } from 'node:crypto'
 import { createReadStream } from 'node:fs'
 import { lstat } from 'node:fs/promises'
 import { basename } from 'node:path'
-
-const chunkBytes = 8 * 1024 * 1024
+import { MAX_ARTIFACT_SIZE, MAX_ARTIFACT_CHUNK } from './public/artifact-limits.js'
 
 export async function uploadFile(client, projectId, file, { id, signal, expected, started } = {}) {
   if (!file) throw new Error('Provide a local file to upload.')
   const local = await lstat(file)
   if (!local.isFile()) throw new Error('Choose a regular file.')
+  if (local.size > MAX_ARTIFACT_SIZE) throw new Error(`Choose a file no larger than ${MAX_ARTIFACT_SIZE / 1024 ** 3} GiB.`)
   const hash = createHash('sha256')
   for await (const chunk of createReadStream(file, { signal })) hash.update(chunk)
   const sha256 = hash.digest('hex')
@@ -26,7 +26,7 @@ export async function uploadFile(client, projectId, file, { id, signal, expected
   let retries = 0
   while (item.offset < item.size) {
     const offset = item.offset
-    const length = Math.min(chunkBytes, item.size - offset)
+    const length = Math.min(MAX_ARTIFACT_CHUNK, item.size - offset)
     try {
       const response = await client.request(`/artifacts/${item.id}`, {
         method: 'PUT', duplex: 'half', signal,

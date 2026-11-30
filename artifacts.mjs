@@ -4,9 +4,9 @@ import { open as openFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { Readable } from 'node:stream';
+import { MAX_ARTIFACT_SIZE, MAX_ARTIFACT_CHUNK } from './public/artifact-limits.js';
 
-export const MAX_ARTIFACT_SIZE = 2 * 1024 ** 3;
-export const MAX_ARTIFACT_CHUNK = 8 * 1024 ** 2;
+export { MAX_ARTIFACT_SIZE, MAX_ARTIFACT_CHUNK };
 
 export class ArtifactError extends Error {
   constructor(status, message, headers = {}) {

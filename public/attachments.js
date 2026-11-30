@@ -1,6 +1,6 @@
+import { MAX_ARTIFACT_SIZE, MAX_ARTIFACT_CHUNK } from './artifact-limits.js';
+
 export const BROWSER_BUFFER_LIMIT = 64 * 1024 ** 2;
-const MAX_SIZE = 2 * 1024 ** 3;
-const CHUNK_BYTES = 8 * 1024 ** 2;
 
 export function fileSize(bytes) {
   if (bytes < 1024) return `${bytes} B`;
@@ -44,7 +44,7 @@ async function transferError(response, fallback) {
 
 export async function sendAttachment({ file, digest, auth, projectId, username, roomId, caption, api, signal, progress }) {
   if (!(file instanceof File) || !file.name) throw new Error("Choose a file to attach.");
-  if (file.size > MAX_SIZE) throw new Error("Choose a file no larger than 2 GiB.");
+  if (file.size > MAX_ARTIFACT_SIZE) throw new Error(`Choose a file no larger than ${MAX_ARTIFACT_SIZE / 1024 ** 3} GiB.`);
   progress("Checking file…");
   const sha256 = await fileDigest(file, digest);
   signal.throwIfAborted();
@@ -71,7 +71,7 @@ export async function sendAttachment({ file, digest, auth, projectId, username, 
     const response = await fetch(artifactUrl(artifact.id), {
       method: "PUT",
       headers: {Authorization:"Bearer " + auth, "Content-Type":"application/octet-stream", "Upload-Offset":String(offset)},
-      body: file.slice(offset, offset + CHUNK_BYTES),
+      body: file.slice(offset, offset + MAX_ARTIFACT_CHUNK),
       signal,
     });
     if (!response.ok) throw await transferError(response, "The upload stopped. Choose the same file to resume.");

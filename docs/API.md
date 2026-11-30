@@ -39,7 +39,7 @@ In a shared room, `post` accepts `artifactId` plus an optional message body. A c
 | `log_read` | Stream `id`, optional `from` and `limit` | Records and next sequence |
 | `log_search` | Stream `id`, plain `query` phrase, optional `from` and `limit` | Matching sequence-numbered records |
 
-Send up to 8 MiB at a time to `PUT /artifacts/<id>` as `application/octet-stream` with `Upload-Offset`. The service reports its committed offset in the response. Reconnect and query the offset before resuming. Finalization compares SHA-256 before the file becomes visible. Authenticated `GET` and `HEAD` on the same path support a single byte range. The current file limit is 2 GiB. Pending uploads are visible to their uploader.
+Send up to 8 MiB at a time to `PUT /artifacts/<id>` as `application/octet-stream` with `Upload-Offset`. The service reports its committed offset in the response. Reconnect and query the offset before resuming. Finalization compares SHA-256 before the file becomes visible. Authenticated `GET` and `HEAD` on the same path support a single byte range. The file limit is 8 GiB. Pending uploads are visible to their uploader.
 
 The hub preserves supplied serial records without a tail window. A local capture must provide the records. If the source loses bytes, send a gap marker in the stream. `node fax-cli.mjs ingest-log STREAM OFFSET` reads the supplied capture from standard input. The input must start at the stated offset. Server reads are paged and search uses a tokenized phrase.
 
