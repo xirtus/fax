@@ -102,7 +102,8 @@ export function createOperationsUI({api, current, render, refreshProject, esc, b
       const status = run.currentProof ? "Current proof" : imageStatus[run.status] || run.status;
       const style = run.currentProof ? "done" : ["failed","interrupted"].includes(run.status) ? "failed" : "";
       return tile(run.title, status, style, `${run.manifest.entries.length} pinned ${run.manifest.entries.length === 1 ? "head" : "heads"}${run.owner ? " · @" + run.owner : ""}`,
-        run.moved ? "Tracked head moved. This run still refers to the pinned commits." : run.note, buttons);
+        run.trackedBase?.moved ? "Base branch moved. This run is historical."
+          : run.moved ? "Tracked head moved. This run still refers to the pinned commits." : run.note, buttons);
     });
     const observed = heads.length ? `<details class="operation-history"><summary>Observed heads (${heads.length})</summary><ul class="operation-heads">${heads.map(head => `<li><strong>${esc(head.repo)}</strong><br>${esc(head.ref)}<br><code title="${esc(head.head || "")}">${esc(shortSha(head.head))}</code></li>`).join("")}</ul></details>` : "";
     html += section("Test images", `${active} active · ${heads.length} observed ${heads.length === 1 ? "head" : "heads"}`, imageActions, tail(imageCards, "No test images queued.") + observed);
@@ -187,13 +188,20 @@ export function createOperationsUI({api, current, render, refreshProject, esc, b
           });
       case "ops-image": {
         const sources = state?.images.heads.filter(head => head.head) || [];
+        const branches = state?.images.supportsTrackedBase ? sources.filter(head => head.ref.startsWith("refs/heads/")) : [];
+        const configuredBase = branches.findIndex(head => head.repo === project.git?.repository?.toLowerCase()
+          && head.ref === "refs/heads/" + project.git?.baseBranch);
+        const baseChoices = [["", "Enter a base SHA manually", configuredBase < 0], ...branches.map((head, index) =>
+          [String(index), `${head.repo} · ${head.ref.slice(11)} · ${shortSha(head.head)}`, index === configuredBase])];
         const choices = sources.map((head, index) => `<fieldset class="task-fields image-source">
           <label class="image-option"><input type="checkbox" name="source" value="${index}">
           <span>${esc(head.repo)}<small>${esc(head.ref)} · <code title="${esc(head.head)}">${shortSha(head.head)}</code></small></span></label>
           ${field("Check names (one per line)", `checks-${index}`, 'maxlength="1500" placeholder="boot"', "textarea")}</fieldset>`).join("");
         return modal("Queue a test image", "Select observed heads and their checks. The queued manifest pins these exact commits.",
           field("Title", "title", 'required maxlength="90"')
-          + field("Base SHA", "baseHead", `required maxlength="64" value="${esc(project.git?.baseSha || "")}"`) + choices,
+          + (branches.length ? select("Base branch", "baseSource", baseChoices, false) : "")
+          + field(branches.length ? "Manual base SHA" : "Base SHA", "baseHead",
+            `${branches.length ? "" : "required "}maxlength="64" value="${esc(project.git?.baseSha || "")}"`) + choices,
           "Queue test image", form => {
             const indexes = form.getAll("source").map(Number);
             if (indexes.length < 1 || indexes.length > 12) throw new Error("Select one to twelve observed heads.");
@@ -201,7 +209,11 @@ export function createOperationsUI({api, current, render, refreshProject, esc, b
               repo:sources[index].repo, ref:sources[index].ref, head:sources[index].head,
               checks:value(form,`checks-${index}`).split("\n").map(name => name.trim()).filter(Boolean),
             }));
-            return update("image_enqueue", {title:value(form,"title"), baseHead:value(form,"baseHead").toLowerCase(), entries}, "Test image queued.");
+            const branchIndex = value(form, "baseSource");
+            const base = branchIndex === "" ? null : branches[Number(branchIndex)];
+            const baseSource = base ? { repo:base.repo, ref:base.ref } : undefined;
+            return update("image_enqueue", {title:value(form,"title"), baseHead:base?.head ?? value(form,"baseHead").toLowerCase(),
+              baseSource, entries}, "Test image queued.");
           });
       }
       case "ops-image-view": {
@@ -226,8 +238,11 @@ export function createOperationsUI({api, current, render, refreshProject, esc, b
           <h3>${esc(range.label)}</h3><p>@${esc(range.owner)} · Offsets ${esc(range.from)}–${esc(range.end)} (end exclusive)</p>
           <div class="task-actions">${button("ops-logs", "Browse proof log", "tasks", {stream:range.streamId, from:range.from, end:range.end, proof:run.id})}</div>
         </article>`).join("");
+        const base = run.trackedBase;
+        const baseDetails = base ? `<p class="dialog-note">${esc(base.repo)} · ${esc(base.ref)}
+          ${base.moved ? ` · current <code>${esc(base.currentHead || "Missing")}</code>` : ""}</p>` : "";
         return modal(run.title, run.currentProof ? "Current proof" : imageStatus[run.status] || run.status,
-          `<p class="dialog-note">Base <code>${esc(run.manifest.baseHead)}</code></p>
+          `<p class="dialog-note">Base <code>${esc(run.manifest.baseHead)}</code></p>${baseDetails}
           <p class="dialog-note">Manifest <code>${esc(run.digest)}</code></p><div class="task-actions">${downloads}</div><div class="image-proof">${bootProof}${captureRanges}${tracks}</div>`);
       }
     }

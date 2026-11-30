@@ -139,6 +139,13 @@ async function rollForward(client, { projectId }, fetched) {
     if (!baseHead || !Array.isArray(prior.manifest?.entries) || !prior.manifest.entries.length) {
       throw new Error('Fax returned an invalid moved manifest.');
     }
+    const baseSource = prior.manifest.baseSource ? normalizedSource(prior.manifest.baseSource) : null;
+    if (baseSource) {
+      const key = sourceKey(baseSource);
+      if (fetched.get(key)?.head !== baseHead || current.get(key) !== baseHead) {
+        return { status: 'skipped', reason: 'The tracked base has changed or lacks a fresh observation.', previousId: prior.id };
+      }
+    }
     const entries = [];
     let hasPullRequest = false;
     for (const entry of prior.manifest.entries) {
@@ -159,11 +166,11 @@ async function rollForward(client, { projectId }, fetched) {
       }
       entries.push({ ...source, head: observation.head, checks: entry.checks });
     }
-    if (!hasPullRequest) {
+    if (!hasPullRequest && !baseSource) {
       return { status: 'skipped', reason: 'A PR base is needed to confirm that the pinned image base is still current.', previousId: prior.id };
     }
     const queued = await operation(client, projectId, 'image_enqueue', {
-      title: prior.title, baseHead, entries, dedupeHistory: true,
+      title: prior.title, baseHead, entries, ...(baseSource && { baseSource }), dedupeHistory: true,
     });
     return { status: queued.existing ? 'existing' : 'queued', previousId: prior.id, id: queued.id };
   } catch (error) {

@@ -239,7 +239,7 @@ export class Operations {
     `).all(projectId).map(row => this.describeImage(row, currentHeads));
     return {
       x17: { grants, requests, blocked: Boolean(blocking), blockedElsewhere: Boolean(blocking && blocking.project_id !== projectId) },
-      images: { heads, runs },
+      images: { heads, runs, supportsTrackedBase: true },
     };
   }
 
@@ -478,8 +478,14 @@ export class Operations {
     return names;
   }
 
-  manifest(projectId, { baseHead, entries }) {
+  manifest(projectId, { baseHead, baseSource, entries }) {
     const base = this.sha(baseHead);
+    let branch;
+    if (baseSource != null) {
+      branch = this.source(baseSource.repo, baseSource.ref);
+      this.check(branch.ref.startsWith('refs/heads/'), 400, 'Track a branch as the image base.');
+      this.check(this.observedHead(projectId, branch) === base, 409, 'The observed image base has changed.');
+    }
     this.check(Array.isArray(entries) && entries.length >= 1 && entries.length <= 12,
       400, 'Provide 1 to 12 exact heads for a test image.');
     const seen = new Set();
@@ -493,7 +499,7 @@ export class Operations {
       this.check(this.observedHead(projectId, source) === head, 409, 'Record the current observed head before queuing this commit.');
       return { ...source, head, checks: this.checks(entry.checks) };
     });
-    return { baseHead: base, entries: pinned };
+    return { baseHead: base, entries: pinned, ...(branch && { baseSource: branch }) };
   }
 
   enqueueImage(me, projectId, request) {
@@ -522,20 +528,29 @@ export class Operations {
     return { id, manifest, digest };
   }
 
-  describeImage(row, currentHeads) {
-    const manifest = JSON.parse(row.manifest);
+  imageTracking(manifest, observed) {
     const tracked = manifest.entries.map(entry => {
-      const currentHead = currentHeads.get(sourceKey(entry)) ?? null;
+      const currentHead = observed(entry);
       return { ...entry, currentHead, moved: currentHead !== entry.head };
     });
-    const moved = tracked.some(entry => entry.moved);
+    const base = manifest.baseSource;
+    const currentBase = base ? observed(base) : null;
+    const trackedBase = base ? { ...base, head: manifest.baseHead, currentHead: currentBase,
+      moved: currentBase !== manifest.baseHead } : null;
+    const moved = trackedBase?.moved === true || tracked.some(entry => entry.moved);
+    return { tracked, ...(trackedBase && { trackedBase }), moved };
+  }
+
+  describeImage(row, currentHeads) {
+    const manifest = JSON.parse(row.manifest);
+    const tracking = this.imageTracking(manifest, source => currentHeads.get(sourceKey(source)) ?? null);
     const results = row.results ? JSON.parse(row.results) : null;
     const artifacts = Object.fromEntries(this.db.prepare(
       'SELECT kind, artifact_id FROM fax_image_artifacts WHERE run_id = ?'
     ).all(row.id).map(({ kind, artifact_id }) => [kind, artifact_id]));
     return {
       id: row.id, title: row.title, status: row.status, owner: row.owner, digest: row.digest,
-      manifest, tracked, moved, currentProof: row.status === 'passed' && !moved,
+      manifest, ...tracking, currentProof: row.status === 'passed' && !tracking.moved,
       results, artifacts, x17Boot: this.x17BootProof(row.id), x17Logs: this.x17LogEvidence(row.id), note: row.note, expiresAt: row.expires_at, createdAt: row.created_at, updatedAt: row.updated_at,
     };
   }
@@ -652,7 +667,7 @@ export class Operations {
     this.db.prepare(`
       UPDATE fax_image_runs SET status = ?, results = ?, claim_hash = NULL, expires_at = NULL, updated_at = ? WHERE id = ?
     `).run(status, JSON.stringify(proof), this.now(), row.id);
-    const moved = manifest.entries.some(entry => this.observedHead(row.project_id, entry) !== entry.head);
+    const { moved } = this.imageTracking(manifest, source => this.observedHead(projectId, source));
     return { status, moved, currentProof: status === 'passed' && !moved };
   }
 

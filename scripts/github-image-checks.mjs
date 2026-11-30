@@ -43,7 +43,15 @@ export function checkPlan(run, config, { includeMoved = false, bootOnly = false 
     seen.add(key(item))
     return { repo: item.repo, ref: item.ref, head: item.head, checks: item.checks }
   })
-  if (digest(JSON.stringify({ baseHead: run.manifest.baseHead, entries })) !== run.digest) {
+  const pinned = { baseHead: run.manifest.baseHead, entries }
+  if (Object.hasOwn(run.manifest, 'baseSource')) {
+    const { repo, ref } = run.manifest.baseSource ?? {}
+    if (!slug(repo) || !refName(ref) || !ref.startsWith('refs/heads/')) {
+      throw new Error('The proof manifest contains an invalid base branch')
+    }
+    pinned.baseSource = { repo, ref }
+  }
+  if (digest(JSON.stringify(pinned)) !== run.digest) {
     throw new Error('The proof manifest digest did not match')
   }
   const reported = new Map(run.results.map(item => [key(item ?? {}), item]))

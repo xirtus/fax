@@ -108,6 +108,13 @@ function freezeManifest({ manifest, digest }, config) {
   })
   // Match the hub's canonical field order, independent of incoming JSON key order.
   const pinned = { baseHead: manifest.baseHead, entries }
+  if (Object.hasOwn(manifest, 'baseSource')) {
+    const { repo, ref } = manifest.baseSource ?? {}
+    if (repo !== config.baseRepository || ref !== config.baseRef) {
+      throw new Error('The tracked image base does not match the worker’s configured base branch')
+    }
+    pinned.baseSource = { repo, ref }
+  }
   if (createHash('sha256').update(JSON.stringify(pinned)).digest('hex') !== digest) {
     throw new Error('The exact-head manifest digest failed verification')
   }
@@ -196,6 +203,7 @@ async function prepareTrees(config, manifest, scratch, signal) {
 
   const base = await fetchRef(config.baseRepository, config.baseRef, manifest.baseHead)
   if (base.observed !== manifest.baseHead) {
+    if (manifest.baseSource) throw new Error('The tracked base moved after the image manifest was frozen')
     await git(base.mirror, ['merge-base', '--is-ancestor', manifest.baseHead, base.observed],
       'The pinned base commit is not in the configured base ref’s history')
   }

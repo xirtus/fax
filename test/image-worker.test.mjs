@@ -68,10 +68,12 @@ test('image worker checks out exact heads and refuses stale proof or a ref moved
   await call('role', { projectId, username: 'image-worker', role: 'code' })
   const repo = 'fixture/source'
   const ref = 'refs/heads/candidate'
+  const baseSource = { repo, ref: 'refs/heads/main' }
   const operations = (op, fields) => call('operations', { op, projectId, ...fields })
   await operations('image_head', { repo, ref, head })
+  await operations('image_head', { ...baseSource, head: baseHead })
   const enqueue = () => operations('image_enqueue', {
-    title: 'Exact-head fixture', baseHead, entries: [{ repo, ref, head, checks: ['sexos-build', 'boot-image'] }],
+    title: 'Exact-head fixture', baseHead, baseSource, entries: [{ repo, ref, head, checks: ['sexos-build', 'boot-image'] }],
   })
 
   const driver = join(root, 'driver.cjs')
@@ -174,6 +176,12 @@ globalThis.fetch = async (input, options) => {
   assert.equal(stale.status, 'interrupted')
   assert.equal(stale.results, null)
   assert.match(stale.note, /exact heads/)
+
+  const movedBase = await enqueue()
+  await git(['update-ref', baseSource.ref, head], mirror)
+  await assert.rejects(run('unexpected'), { code: 1 })
+  assert.match((await view(movedBase.id)).note, /tracked base moved/)
+  await git(['update-ref', baseSource.ref, baseHead], mirror)
 
   const moved = await enqueue()
   await git(['update-ref', ref, baseHead], mirror)

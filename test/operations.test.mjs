@@ -173,6 +173,34 @@ test('image proof uses the frozen heads even when GitHub observations move durin
   assert.ok(!JSON.stringify(history).includes(run.claim));
 });
 
+test('a tracked base move makes exact image proof historical without changing its results', t => {
+  const { admin, projectId, operations, register } = setup(t);
+  const operator = operations(admin);
+  const builder = operations(register('image-worker', [projectId], 'code'));
+  const baseSource = { repo: source.repo, ref: 'refs/heads/master' };
+  operator('image_head', { ...baseSource, head: baseHead });
+  operator('image_head', { ...source, head: oldHead });
+  const input = { title: 'Tracked base fixture', baseHead, baseSource, entries: [entry(oldHead)] };
+  const queued = operator('image_enqueue', input);
+  const { run } = builder('image_claim');
+  assert.equal(run.id, queued.id);
+  assert.deepEqual(run.manifest.baseSource, { ...baseSource, repo: baseSource.repo.toLowerCase() });
+  const waiting = operator('image_enqueue', { ...input, entries: [{ ...entry(oldHead), checks: ['Extra check'] }] });
+  operator('image_head', { ...baseSource, head: newHead, expectedHead: baseHead });
+  assert.throws(() => operator('image_enqueue', input), { status: 409 });
+  assert.deepEqual(builder('image_claim'), { run: null });
+  assert.deepEqual(builder('image_finish', {
+    id: run.id, claim: run.claim, digest: run.digest, results: [checked(oldHead)],
+  }), { status: 'passed', moved: true, currentProof: false });
+  const historical = operator('image_run', { id: run.id }).run;
+  assert.equal(historical.tracked[0].moved, false);
+  assert.equal(historical.trackedBase.currentHead, newHead);
+  assert.equal(historical.trackedBase.moved, true);
+  assert.equal(historical.results[0].head, oldHead);
+  assert.deepEqual(builder('image_claim'), { run: null });
+  assert.equal(operator('image_run', { id: waiting.id }).run.moved, true);
+});
+
 test('moved queued manifests are skipped and stale image claims cannot submit proof', t => {
   const { admin, projectId, operations, register, advance } = setup(t);
   const operator = operations(admin);

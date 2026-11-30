@@ -178,6 +178,27 @@ test('a closed pull request withdraws its current head and preserves historical 
   assert.throws(() => image(pull, original), { status: 409 });
 });
 
+test('automatic reruns keep the tracked branch and stop when the base advances', async t => {
+  const { client, config, operation, setHead } = setup(t);
+  const baseSource = { ...branch, ref: 'refs/heads/master' };
+  setHead(pull, original);
+  setHead(baseSource, baseHead);
+  operation('image_enqueue', { title: 'Track the base', baseHead, baseSource,
+    entries: [{ ...pull, head: original, checks: ['Boot'] }] });
+  const settings = { ...config, sources: [baseSource, pull], requeueMoved: true };
+  const fetcher = (base, head) => async url => url.includes('/pulls/') ? githubPull(head, base)
+    : Response.json({ ref: baseSource.ref, object: { type: 'commit', sha: base } });
+  const rerun = await observeHeads(client, settings, { fetcher: fetcher(baseHead, moved) });
+  assert.equal(rerun.requeue.status, 'queued');
+  const fresh = operation('image_run', { id: rerun.requeue.id }).run;
+  assert.deepEqual(fresh.manifest.baseSource, baseSource);
+  const afterBaseMove = await observeHeads(client, settings, { fetcher: fetcher(newer, moved) });
+  assert.equal(afterBaseMove.requeue.status, 'skipped');
+  assert.match(afterBaseMove.requeue.reason, /tracked base has changed/);
+  assert.equal(operation('state').images.runs.length, 2);
+  assert.deepEqual(operation('image_claim'), { run: null });
+});
+
 test('a moved PR base and a branch-only manifest stay off automatic rollforward', async t => {
   const { client, calls, config, operation, setHead, image } = setup(t);
   setHead(pull, original);

@@ -73,7 +73,7 @@ Use `action: "operations"` and `projectId` with these `op` values.
 | `x17_interrupt` | Lease `id`, `claim` for a non-operator, `note` |
 | `x17_cancel` / `x17_reconcile` | Request `id` and optional cancellation note or required reconciliation `note` |
 | `image_head` | `repo`, `ref`, `head`, optional `expectedHead` for compare-and-set |
-| `image_enqueue` | `title`, exact `baseHead`, and `entries: [{repo, ref, head, checks}]` |
+| `image_enqueue` | `title`, exact `baseHead`, optional observed branch `baseSource: {repo, ref}`, and `entries: [{repo, ref, head, checks}]` |
 | `image_run` | Exact run `id`. Returns the run, current-head state, proof, and associated artifact IDs |
 | `image_claim` | Returns the next current run, claim, and frozen manifest digest |
 | `image_renew` | Run `id` and `claim` |

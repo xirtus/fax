@@ -111,6 +111,8 @@ node fax-x17.mjs PROJECT_ID LEASE_ID release
 
 The private image worker config lists its project, base repository, allowed mirrors or canonical HTTPS repository URLs and refs, and an explicit local build executable and arguments. The worker checks out each frozen commit in a separate detached worktree and passes their paths to the configured build driver in a JSON file named by `FAX_IMAGE_INPUT`. The bundled driver assembles the unsigned image through the local SexOS build path and writes proof to `FAX_IMAGE_PROOF`. The separate release command checks that proof before signing. Run the worker with `node scripts/image-worker.mjs --config /path/to/image-worker.json`. GitHub reporting is a separately scoped operation.
 
+Select an observed base branch when queuing an image to track its head alongside the candidate commits. A base change makes earlier proof historical and an unstarted run ineligible. A running worker can still report results for the original commits. Enter a base SHA manually to test against a fixed historical base.
+
 ```json
 {
   "projectId": "your-project-id",
